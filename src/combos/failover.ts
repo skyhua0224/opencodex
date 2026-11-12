@@ -1,10 +1,18 @@
 import { parseResetCooldownMs } from "../codex/routing";
-import { classifyError, isCyberPolicyCode } from "../lib/errors";
+import { classifyError, isCyberPolicyCode, isTerminalRefusalCode } from "../lib/errors";
+import { isHardPolicyOrOriginRefusal } from "../lib/hard-refusal";
 import { isNonReplayableUpstreamCode } from "../lib/upstream-retry";
 import { isAnthropicBillingFailure } from "../providers/anthropic-billing-refusal";
+import { hasConflictingReasoningEffortCode } from "../providers/reasoning-metadata";
 import { isKiroAccountProfileRefusal } from "../adapters/kiro-refusal";
 import type { OcxComboTarget } from "../types";
 import { targetKey } from "./types";
+import { PersistedCooldownMap } from "./cooldown-store";
+import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
+import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
+
+// The verdict lives in a dependency-free leaf so the presentation classifier can share it.
+export { isDefiniteContextOverflow };
 import {
   captureConfigGeneration,
   sweepExpiredOnWrite,
@@ -13,259 +21,39 @@ import {
 
 interface TargetCooldown {
   cooldownUntil: number;
+  revision: number;
   status?: number;
-  /**
-   * True when the hold came from the BREAKER (consecutive failures past the threshold), not from
-   * a single post-failure cooldown. Only a tripped breaker is a hard exclusion; everything short
-   * of it is a demotion that still lets the ladder reach the row when nothing better is left.
-   */
-  breakerTripped?: boolean;
-}
-
-/**
- * Circuit-breaker policy, the 熔断 half of what cc-switch does next to its 降级 queue.
- *
- * Failover alone only says "this attempt failed, try the next one"; without a breaker a provider
- * that is down for an hour still costs one full attempt on every request. These numbers mirror
- * the cc-switch settings shape: consecutive failures to open, a recovery wait, then consecutive
- * successes to close.
- */
-export interface ComboBreakerPolicy {
-  /** Consecutive failures that open the circuit. */
-  failureThreshold: number;
-  /** Consecutive successes after a trial that close it again. */
-  successThreshold: number;
-  /** How long an opened circuit stays open before a trial is allowed. */
-  openMs: number;
-}
-
-export const DEFAULT_COMBO_BREAKER: ComboBreakerPolicy = {
-  failureThreshold: 3,
-  successThreshold: 2,
-  openMs: 180_000,
-};
-
-/** Effective breaker policy for one combo, falling back per field to the defaults above. */
-export function comboBreakerPolicy(combo: {
-  breakerFailureThreshold?: number;
-  breakerSuccessThreshold?: number;
-  breakerOpenMs?: number;
-} | undefined): ComboBreakerPolicy {
-  return {
-    failureThreshold: combo?.breakerFailureThreshold ?? DEFAULT_COMBO_BREAKER.failureThreshold,
-    successThreshold: combo?.breakerSuccessThreshold ?? DEFAULT_COMBO_BREAKER.successThreshold,
-    openMs: combo?.breakerOpenMs ?? DEFAULT_COMBO_BREAKER.openMs,
-  };
-}
-
-/** Per-target consecutive outcomes. A circuit is open while its cooldown is running. */
-interface TargetCircuit {
-  failures: number;
-  successes: number;
-}
-
-const targetCircuits = new Map<string, TargetCircuit>();
-
-/**
- * Targets that were STUCK (first-byte deadline hit) recently, so the ladder puts them behind the
- * others instead of paying the same timeout on them first every single turn. Time-boxed rather
- * than counted: one stuck attempt defers the target for ten minutes, and a success clears it
- * immediately, so a provider that recovers is back in its price slot right away.
- */
-const targetStuckAt = new Map<string, number>();
-const TARGET_STUCK_DEFER_MS = 10 * 60_000;
-
-export function comboTargetDeferred(comboId: string, target: Pick<OcxComboTarget, "provider" | "model">, now = Date.now()): boolean {
-  const at = targetStuckAt.get(cooldownMapKey(comboId, target));
-  return at !== undefined && now - at < TARGET_STUCK_DEFER_MS;
 }
 
 const DEFAULT_COOLDOWN_MS = 60_000;
-/**
- * Failures this proxy produced itself, not verdicts from the provider.
- *
- * A local fence (main-profile maintenance/drain, credentials we refused to read) says nothing
- * about the upstream account, so counting it as capacity used to park the official provider on the
- * hour-scale ladder for an hour while the account was demonstrably serving direct traffic. Local
- * fences still fail over and still cool the target; they just never escalate the provider ladder.
- */
-function isLocalFenceMessage(message: string | undefined): boolean {
-  const text = message ?? "";
-  return /opencodex local .*maintenance is active|native-main profile|main profile (?:maintenance|drain)/i.test(text);
-}
-/**
- * Ceiling for a target cooldown, INCLUDING a tripped breaker's open window.
- *
- * Ten minutes: upstream 2.80 raised it from the fork's two, and the exhaustion/permanent-failure
- * suites encode it. A spent account window or an unpaid credential does not turn over in a
- * minute, and the tiered picker already keeps a tripped row out of the healthy set, so this
- * ceiling is what the ladder's "stop paying for a doomed send" arm actually waits.
- */
 const MAX_COOLDOWN_MS = 10 * 60_000;
-
-/** Ceiling for an explicit upstream delay (Retry-After or a quota reset): one day, never longer. */
 const MAX_SERVER_DELAY_MS = 24 * 60 * 60_000;
+/** Short cooldown for request-rate 429s (for example provider code 1302) that omit Retry-After. */
+export const COMBO_REQUEST_RATE_COOLDOWN_MS = 5_000;
 
-/**
- * Provider-level capacity hold ladder, in milliseconds: 10min, then 1h, 3h, 6h, 12h, 24h flat.
- *
- * A capacity / risk-control verdict is not a transient blip -- the account is throttled or flagged
- * and it recovers on the operator's side, not ours. Cooling the combo TARGET for a minute (the
- * usual cooldown) would walk the same provider again on the next request, so the whole PROVIDER is
- * parked instead, for longer each time it repeats, and a success clears it.
- *
- * The first rung is deliberately short: the account's own capacity window turned over in minutes
- * on 2026-09-19 (direct traffic succeeded minutes after a park) while an hour-long first rung kept
- * the working channel out of every combo. Escalation is unchanged -- a provider that still fails
- * after a rung expires advances through the operator's original 1h/3h/6h/12h/24h steps.
- */
-const CAPACITY_HOLD_LADDER_MS = [10, 60, 180, 360, 720, 1440].map(minutes => minutes * 60_000);
-
-interface ProviderCapacityHold {
+// Fork compatibility: keep the provider-scoped capacity hold surface used by the combo picker.
+// The upstream cooldown store remains authoritative for ordinary target failures.
+export interface ProviderCapacityHold {
   until: number;
   escalations: number;
   reason: string;
-  /** `capacity` holds survive a success; `failures` holds are released once the provider answers. */
   kind?: "capacity" | "failures";
-  /** Last capacity verdict seen, used to decay the escalation rung after a long quiet period. */
-  lastHitAt?: number;
-  /** Set while a half-open trial is in flight: the row stays skipped until it answers. */
   probing?: boolean;
-  /** When the current expiry was last probed, so one expiry is probed exactly once. */
-  lastProbeAt?: number;
-  /** Failed background re-checks in this streak (relay holds stop probing at RELAY_PROBE_MAX). */
-  probes?: number;
 }
-
 const providerCapacityHolds = new Map<string, ProviderCapacityHold>();
+const providerCapacityHits = new Map<string, number[]>();
+const providerCapacityLadderMs = [10, 60, 180, 360, 720, 1440].map(minutes => minutes * 60_000);
+const providerProbeHoldMs = 90_000;
+const providerTargetDeferredAt = new Map<string, number>();
 
-/**
- * Repeated-failure trips, shared by EVERY combo that targets the provider.
- *
- * Per-(combo, target) cooldowns make each ladder learn the same lesson separately: four codex
- * combos each had to trip the same broken channel before any of them stopped walking it. This
- * ledger is provider-scoped instead, so the first ladder that discovers a dead channel parks it
- * for all of them -- and the hold clears on the first success, so a recovered provider is back
- * immediately. Deliberately SHORT compared with the official-OpenAI ladder: a relay channel
- * usually recovers on its own, and 15 minutes is enough for its upstream to settle.
- */
-const providerFailureTimes = new Map<string, number[]>();
-const PROVIDER_FAILURE_WINDOW_MS = 15 * 60_000;
-const PROVIDER_FAILURE_LIMIT = 3;
-/**
- * How long a relay stays demoted after it tripped the shared failure ledger.
- *
- * Deliberately short: the hold is a "step aside for a moment", not a sentence. Background
- * retries (below) keep checking the channel and the first success restores it immediately.
- */
-const PROVIDER_FAILURE_HOLD_MS = 90_000;
-/** Background re-checks per hold: five tries, then leave the row demoted until it is used again. */
-const RELAY_PROBE_MAX = 5;
-const RELAY_PROBE_MIN_INTERVAL_MS = 30_000;
-const RELAY_PROBE_GIVE_UP_HOLD_MS = 5 * 60_000;
-
-/** Record one failed attempt for the provider; returns true when that trips a shared hold. */
-export function noteProviderFailure(provider: string, now = Date.now()): boolean {
-  const times = (providerFailureTimes.get(provider) ?? []).filter(at => now - at < PROVIDER_FAILURE_WINDOW_MS);
-  times.push(now);
-  providerFailureTimes.set(provider, times);
-  if (times.length < PROVIDER_FAILURE_LIMIT) return false;
-  const existing = providerCapacityHolds.get(provider);
-  const until = now + PROVIDER_FAILURE_HOLD_MS;
-  if (existing && existing.until >= until) return true;
-  providerCapacityHolds.set(provider, {
-    until,
-    escalations: (existing?.escalations ?? 0) + 1,
-    reason: `repeated failures (${times.length} in ${Math.round(PROVIDER_FAILURE_WINDOW_MS / 60000)}min)`,
-    kind: "failures",
-  });
-  return true;
+export function comboTargetDeferred(comboId: string, target: Pick<OcxComboTarget, "provider" | "model">, now = Date.now()): boolean {
+  const at = providerTargetDeferredAt.get(`${comboId}\0${targetKey(target)}`);
+  return at !== undefined && now - at < 10 * 60_000;
 }
-
-/** Consecutive capacity verdicts, per provider; cleared by the first success from that provider. */
-const providerCapacityStreaks = new Map<string, number>();
 
 export function isProviderCapacityHeld(provider: string, now = Date.now()): boolean {
   const hold = providerCapacityHolds.get(provider);
-  if (!hold) return false;
-  // A trial in flight keeps the row skipped: the whole point of the probe is that the operator
-  // never sees the failure it is looking for.
-  return hold.until > now || hold.probing === true;
-}
-
-/**
- * Which kind of provider hold is active, for callers that must rank it.
- *
- * `capacity` is the official-OpenAI hour-scale ladder (never walked before anything else),
- * `failures` is the short relay hold that only demotes the row.
- */
-export function providerHoldKind(provider: string, now = Date.now()): "capacity" | "failures" | undefined {
-  const hold = providerCapacityHolds.get(provider);
-  if (!hold || (hold.until <= now && hold.probing !== true)) return undefined;
-  return hold.kind === "failures" ? "failures" : "capacity";
-}
-
-/**
- * Claim the one probe an expired hold is allowed, or return false when there is nothing to probe.
- *
- * Called from the combo path, so a probe happens exactly when a request would otherwise have hit
- * the just-expired hold -- once per expiry, not on a timer. At the first rung that is one tiny
- * request per hour, far below anything an upstream reads as abuse; higher rungs are probed
- * proportionally less often.
- */
-export function claimProviderProbe(provider: string, now = Date.now()): boolean {
-  const hold = providerCapacityHolds.get(provider);
-  if (!hold || hold.probing === true) return false;
-  if (hold.kind === "capacity") {
-    // The official ladder probes exactly once per expiry, and only after that quiet hour (or
-    // three, or twelve) has actually elapsed. That patience is the point of the ladder.
-    if (hold.until > now) return false;
-    if ((hold.lastProbeAt ?? 0) >= hold.until) return false;
-    hold.probing = true;
-    hold.lastProbeAt = now;
-    return true;
-  }
-  // Relay hold: keep checking WHILE it is demoted -- a bounded number of tries, spaced out -- so
-  // a channel that recovers is back in its price slot within seconds instead of waiting for the
-  // hold to expire. The first success clears the hold outright (finishProviderProbe).
-  if ((hold.probes ?? 0) >= RELAY_PROBE_MAX) return false;
-  if (now - (hold.lastProbeAt ?? 0) < RELAY_PROBE_MIN_INTERVAL_MS) return false;
-  hold.probing = true;
-  hold.lastProbeAt = now;
-  return true;
-}
-
-/**
- * Outcome of a half-open trial: success re-admits the provider immediately, failure advances the
- * escalation rung so a still-overloaded provider is parked for longer, not retried as often.
- */
-export function finishProviderProbe(provider: string, ok: boolean, now = Date.now()): void {
-  const hold = providerCapacityHolds.get(provider);
-  if (!hold) return;
-  hold.probing = false;
-  if (ok) {
-    providerCapacityHolds.delete(provider);
-    providerCapacityStreaks.delete(provider);
-    providerCapacityHits.delete(provider);
-    return;
-  }
-  // Relay rows only ever carry the short shared-failure hold. Escalating one here walked the
-  // hour-scale ladder (1h -> 3h -> 6h -> 12h -> 24h) onto channels whose upstreams recover on
-  // their own -- that ladder is the official-OpenAI policy and nobody else's. Re-arm the
-  // short hold instead, counting this failed background retry; after RELAY_PROBE_MAX of them the
-  // row stays demoted for a while and stops probing until a real request produces a new verdict.
-  if (hold.kind !== "capacity") {
-    const probes = (hold.probes ?? 0) + 1;
-    providerCapacityHolds.set(provider, {
-      ...hold,
-      until: now + (probes >= RELAY_PROBE_MAX ? RELAY_PROBE_GIVE_UP_HOLD_MS : PROVIDER_FAILURE_HOLD_MS),
-      probing: false,
-      probes,
-      lastHitAt: now,
-    });
-    return;
-  }
-  holdProviderForCapacity(provider, "half-open probe failed", now);
+  return !!hold && (hold.until > now || hold.probing === true);
 }
 
 export function providerCapacityHold(provider: string, now = Date.now()): ProviderCapacityHold | undefined {
@@ -273,83 +61,40 @@ export function providerCapacityHold(provider: string, now = Date.now()): Provid
   return hold && hold.until > now ? hold : undefined;
 }
 
-/** Park a provider after a capacity verdict and return the hold it now carries. */
 export function holdProviderForCapacity(provider: string, reason: string, now = Date.now()): ProviderCapacityHold {
   const previous = providerCapacityHolds.get(provider);
-  // A verdict that arrives while the row is ALREADY parked is a retry hitting the same rail, not a
-  // new escalation. The ladder exists to buy the account quiet time (1h -> 3h -> 6h -> 12h -> 24h),
-  // and it must only advance when a FRESH attempt fails after that quiet -- the half-open probe
-  // does exactly that, because it runs on the expired hold. Counting request-level retries here
-  // walked the whole ladder to 24h inside one minute of client retries.
-  if (previous && previous.until > now) {
-    // Still parked: record the activity so the "a quiet day resets the ladder" rule does not fire
-    // while the row is provably still failing, but keep the rung and its expiry exactly as they
-    // were. Only an elapsed hold followed by a failed trial advances this ladder.
-    const activity: ProviderCapacityHold = { ...previous, lastHitAt: now };
-    providerCapacityHolds.set(provider, activity);
-    return activity;
-  }
-  const quiet = previous?.lastHitAt !== undefined && now - previous.lastHitAt > CAPACITY_RUNG_RESET_MS;
-  const streak = (quiet ? 0 : providerCapacityStreaks.get(provider) ?? 0) + 1;
-  providerCapacityStreaks.set(provider, streak);
-  const holdMs = CAPACITY_HOLD_LADDER_MS[Math.min(streak, CAPACITY_HOLD_LADDER_MS.length) - 1]!;
-  const hold: ProviderCapacityHold = { until: now + holdMs, escalations: streak, reason, kind: "capacity", lastHitAt: now };
+  const escalations = Math.min((previous?.escalations ?? 0) + 1, providerCapacityLadderMs.length);
+  const hold = { until: now + providerCapacityLadderMs[escalations - 1]!, escalations, reason, kind: "capacity" as const };
   providerCapacityHolds.set(provider, hold);
   return hold;
 }
 
-/** A capacity rung decays after a full quiet day, so a recovered account starts at one hour again. */
-const CAPACITY_RUNG_RESET_MS = 24 * 60 * 60 * 1000;
-
-/** Capacity verdicts counted as "multiple" before the rung is used up. */
-const CAPACITY_HIT_WINDOW_MS = 30 * 60_000;
-const CAPACITY_HIT_LIMIT = 2;
-
-const providerCapacityHits = new Map<string, number[]>();
-
-/**
- * Count a capacity verdict and trip the hold ladder once the provider produced several of them.
- *
- * Counting is windowed on purpose: the official account fails INTERMITTENTLY (a success between
- * two overloads is common), so requiring consecutive failures means it never parks and the
- * operator keeps seeing the overload error every other request. Two verdicts inside half an hour
- * is the signal to give the account a rest.
- */
 export function noteProviderCapacityVerdict(provider: string, reason: string, now = Date.now()): ProviderCapacityHold | null {
-  const hits = (providerCapacityHits.get(provider) ?? []).filter(at => now - at < CAPACITY_HIT_WINDOW_MS);
+  const hits = (providerCapacityHits.get(provider) ?? []).filter(at => now - at < 30 * 60_000);
   hits.push(now);
   providerCapacityHits.set(provider, hits);
-  if (hits.length < CAPACITY_HIT_LIMIT) return null;
-  return holdProviderForCapacity(provider, reason, now);
+  return hits.length >= 2 ? holdProviderForCapacity(provider, reason, now) : null;
+}
+
+export function claimProviderProbe(provider: string, now = Date.now()): boolean {
+  const hold = providerCapacityHolds.get(provider);
+  if (!hold || hold.probing || hold.until > now) return false;
+  hold.probing = true;
+  return true;
+}
+
+export function finishProviderProbe(provider: string, ok: boolean, now = Date.now()): void {
+  const hold = providerCapacityHolds.get(provider);
+  if (!hold) return;
+  if (ok) { providerCapacityHolds.delete(provider); return; }
+  hold.probing = false;
+  holdProviderForCapacity(provider, "half-open probe failed", now);
 }
 
 export function noteProviderSuccess(provider: string): void {
-  // A success clears the RELAY failure ledger -- that provider is back in use -- but it must NOT
-  // clear an official-provider capacity hold: an account that alternates success and overload
-  // would never stay parked, so every other request would surface the overload again. The hold
-  // expires on its own, and the next verdict re-trips at the next rung.
   const hold = providerCapacityHolds.get(provider);
   if (!hold || hold.kind !== "capacity") providerCapacityHolds.delete(provider);
-  providerFailureTimes.delete(provider);
 }
-
-/**
- * Does this failure read as capacity / risk control rather than a bad request?
- *
- * Covers the relay spellings (`capacity`, `capacity_exceeded`, `at capacity`), OpenAI's overload
- * wording, and the rate-limit family that a flagged account returns.
- */
-export function isCapacityVerdict(status: number | undefined, code: string | null | undefined, message: string | undefined): boolean {
-  const normalizedCode = String(code ?? "").trim().toLowerCase();
-  if (["capacity", "capacity_exceeded", "capacity_reached", "at_capacity", "insufficient_capacity"].includes(normalizedCode)) {
-    return true;
-  }
-  const text = String(message ?? "").toLowerCase();
-  if (/\bcapacity\b|at capacity|overloaded|over capacity|满载|容量不足|风控/.test(text)) return true;
-  return status === 429 && /rate limit|quota|limit/i.test(text);
-}
-/** Short cooldown for request-rate 429s (for example provider code 1302) that omit Retry-After. */
-export const COMBO_REQUEST_RATE_COOLDOWN_MS = 5_000;
 
 const QUOTA_LIMIT_CODES = new Set([
   "1308",
@@ -372,7 +117,11 @@ const HTTP_MONTH_INDEX: Record<string, number> = {
 };
 
 /** Map<`${comboId}\0${provider/model}`, TargetCooldown> */
-const targetCooldowns = new Map<string, TargetCooldown>();
+// Never reset: an in-flight reservation may still refer to an entry cleared from the map.
+let nextCooldownRevision = 0;
+// Disk-backed (combo-cooldowns.json): a restart keeps every live, reset-aware cooldown.
+const targetCooldowns = new PersistedCooldownMap<TargetCooldown>(() => ++nextCooldownRevision);
+registerOptionalShutdownHook("combo-target-cooldowns", () => targetCooldowns.flushForShutdown());
 let lastReconciledGeneration = 0;
 let liveComboTargets = new Set<string>();
 
@@ -486,25 +235,46 @@ export function isComboTargetInCooldown(
   const entry = targetCooldowns.get(key);
   if (!entry) return false;
   if (entry.cooldownUntil <= now) {
-    targetCooldowns.delete(key);
+    targetCooldowns.dropLocal(key);
     return false;
   }
   return true;
 }
 
-/**
- * Whether this target's hold is a TRIPPED BREAKER (consecutive failures past the threshold).
- *
- * The distinction matters to the picker: a single failure only demotes a row, while a tripped
- * breaker takes it out of the healthy tier until it is probed or the window expires.
- */
-export function isComboTargetBreakerOpen(
+/** The live cooldown expiry for one target, or undefined once it is absent or elapsed. */
+export function comboTargetCooldownExpiry(
   comboId: string,
   target: Pick<OcxComboTarget, "provider" | "model">,
   now = Date.now(),
-): boolean {
-  const entry = targetCooldowns.get(cooldownMapKey(comboId, target));
-  return Boolean(entry && entry.breakerTripped === true && entry.cooldownUntil > now);
+): number | undefined {
+  const key = cooldownMapKey(comboId, target);
+  const entry = targetCooldowns.get(key);
+  if (!entry) return undefined;
+  if (entry.cooldownUntil <= now) {
+    targetCooldowns.dropLocal(key);
+    return undefined;
+  }
+  return entry.cooldownUntil;
+}
+
+/** Identity of the current live write, independent of its possibly repeated expiry. */
+export function comboTargetCooldownRevision(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  now = Date.now(),
+): number | undefined {
+  return isComboTargetInCooldown(comboId, target, now)
+    ? targetCooldowns.get(cooldownMapKey(comboId, target))?.revision : undefined;
+}
+
+/** Lift only the reserved write; a replacement with even the same expiry survives. */
+export function clearComboTargetCooldownIfUnchanged(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  expectedRevision: number,
+): void {
+  const key = cooldownMapKey(comboId, target);
+  if (targetCooldowns.get(key)?.revision === expectedRevision) targetCooldowns.dropLocal(key);
 }
 
 export function isTransientRequestRateLimit(input: {
@@ -534,7 +304,7 @@ export function remainingComboCooldownMs(comboId: string, now = Date.now()): num
     if (!key.startsWith(prefix)) continue;
     const remaining = cooldown.cooldownUntil - now;
     if (remaining <= 0) {
-      targetCooldowns.delete(key);
+      targetCooldowns.dropLocal(key);
       continue;
     }
     if (soonest === undefined || remaining < soonest) soonest = remaining;
@@ -578,13 +348,6 @@ export function coolComboTarget(
     status?: number;
     code?: string | null;
     message?: string;
-    breaker?: ComboBreakerPolicy;
-    /**
-     * True only for the OFFICIAL OpenAI forward row. Its capacity / overload verdicts come from
-     * OpenAI's own risk control, which lasts hours, so they escalate through the hold ladder.
-     * Every other provider gets plain failover + breaker: it recovers when it recovers.
-     */
-    capacityHoldLadder?: boolean;
   },
 ): boolean {
   const now = options?.now ?? Date.now();
@@ -604,7 +367,7 @@ export function coolComboTarget(
     // A spent account window or an unpaid/rejected credential does not turn over in a minute,
     // so the 60s default would re-offer a target that cannot succeed. Only the duration
     // changes; the scope and hop decisions are untouched.
-    ?? (isAccountWindowExhausted(options?.message ?? "", options?.code)
+    ?? (isAccountWindowExhausted(options?.message ?? "", options?.code, options?.status)
       || PROVIDER_SCOPED_FAILURE_CODES.has(normalizedFailureCode(options?.code))
       ? MAX_COOLDOWN_MS
       : isTransientRequestRateLimit({
@@ -612,87 +375,14 @@ export function coolComboTarget(
         code: options?.code,
         message: options?.message,
       }) ? COMBO_REQUEST_RATE_COOLDOWN_MS : DEFAULT_COOLDOWN_MS);
-  const circuitKey = cooldownMapKey(comboId, target);
-  // A first-byte deadline (or an upstream gateway timeout) is the "this channel is stuck" shape:
-  // remember it so the ladder stops putting it first on every turn.
-  if (options?.status === 504 || String(options?.message ?? "").includes("first-byte timeout")) {
-    targetStuckAt.set(circuitKey, now);
-  }
-  // One failure still moves on immediately (that is the ladder); the long hold starts only once
-  // the same target has failed failureThreshold times in a row, and a success clears the count.
-  const circuit = targetCircuits.get(circuitKey) ?? { failures: 0, successes: 0 };
-  circuit.failures += 1;
-  circuit.successes = 0;
-  targetCircuits.set(circuitKey, circuit);
-  const breaker = options?.breaker;
-  const breakerTripped = Boolean(breaker && circuit.failures >= breaker.failureThreshold);
-  const fallbackCooldownMs = serverDelayMs ?? Math.min(Math.max(cooldownMs, 1), MAX_COOLDOWN_MS);
-  const holdMs = breakerTripped
-    ? Math.max(fallbackCooldownMs, breaker?.openMs ?? 0)
-    : fallbackCooldownMs;
-  targetCooldowns.set(circuitKey, {
-    cooldownUntil: now + Math.max(holdMs, 1),
-    ...(breakerTripped ? { breakerTripped: true } : {}),
+  targetCooldowns.set(cooldownMapKey(comboId, target), {
+    revision: ++nextCooldownRevision,
+    // Local fallbacks are capped at ten minutes; explicit server delays at one day.
+    cooldownUntil: now + (serverDelayMs ?? Math.min(Math.max(cooldownMs, 1), MAX_COOLDOWN_MS)),
     status: options?.status,
   });
-  // Capacity / risk control parks the whole provider, not just this target: the verdict is about
-  // the account, so every combo and model that targets it should stay away until it recovers.
-  // The official OpenAI row is parked on ANY 5xx (plus an explicit capacity verdict at any
-  // status): its soft risk control shows up as "overloaded" 5xx with no capacity word in it, and
-  // the operator has asked for the hour-scale ladder rather than per-request retries. Every other
-  // provider needs the explicit capacity signal and otherwise keeps plain failover + breaker.
-  const parkWorthy = options?.capacityHoldLadder === true
-    && !isLocalFenceMessage(options?.message)
-    && (isCapacityVerdict(options?.status, options?.code, options?.message) || (options?.status ?? 0) >= 500);
-  if (parkWorthy) {
-    const hold = noteProviderCapacityVerdict(target.provider, String(options?.message ?? "capacity").slice(0, 120), now);
-    if (hold) {
-      console.warn(`[combo] ${comboId}: ${target.provider} parked ${Math.round((hold.until - now) / 60000)}min (capacity rung #${hold.escalations}, ${hold.reason})`);
-    }
-  } else if (((options?.status ?? 0) >= 500 || options?.status === 429)
-    && !isLocalFenceMessage(options?.message)) {
-    // Provider-side failures only: a 4xx that describes the request must not park a provider for
-    // everyone. 5xx and rate limits are the shapes a dead or throttled channel shows.
-    if (noteProviderFailure(target.provider, now)) {
-      const hold = providerCapacityHolds.get(target.provider)!;
-      console.warn(`[combo] ${comboId}: ${target.provider} parked ${Math.round((hold.until - now) / 60000)}min (shared failure hold #${hold.escalations})`);
-    }
-  }
   sweepExpiredOnWrite(now);
   return true;
-}
-
-/**
- * Record a successful attempt.
- *
- * After a tripped circuit this counts trial wins and closes the circuit once `successThreshold`
- * of them land in a row (cc-switch's 恢复成功阈值); below the threshold a single success just
- * clears the failure count, because the provider was never actually held.
- */
-export function noteComboTargetSuccess(
-  comboId: string,
-  target: Pick<OcxComboTarget, "provider" | "model">,
-  breaker: ComboBreakerPolicy = DEFAULT_COMBO_BREAKER,
-): void {
-  const key = cooldownMapKey(comboId, target);
-  const circuit = targetCircuits.get(key);
-  targetStuckAt.delete(key);
-  // A success is the strongest evidence available -- the row just answered -- so its demotion ends
-  // right here: the next pick puts it back in its price slot ("cheaper one works again -> go
-  // back to it"). The consecutive-failure counter that OPENS the breaker is tracked separately
-  // below and still needs the breaker's success threshold to be considered fully reset.
-  targetCooldowns.delete(key);
-  if (!circuit) return;
-  if (circuit.failures >= breaker.failureThreshold) {
-    circuit.successes += 1;
-    if (circuit.successes >= breaker.successThreshold) {
-      circuit.failures = 0;
-      circuit.successes = 0;
-    }
-    return;
-  }
-  circuit.failures = 0;
-  circuit.successes = 0;
 }
 
 export function earliestComboCooldown(
@@ -732,30 +422,359 @@ export function sweepExpiredComboTargetCooldowns(now = Date.now()): number {
   let removed = 0;
   for (const [key, cooldown] of targetCooldowns) {
     if (cooldown.cooldownUntil > now) continue;
-    targetCooldowns.delete(key);
+    targetCooldowns.dropLocal(key);
     removed += 1;
   }
   return removed;
 }
 
-export function clearComboTargetCooldowns(comboId?: string): void {
+/** Clear all cooldowns, one combo, or only the supplied target keys within that combo. */
+export function clearComboTargetCooldowns(comboId?: string, targetKeys?: Iterable<string>): void {
   if (comboId === undefined) {
-    targetCooldowns.clear();
+    targetCooldowns.clearAllPersisted();
     liveComboTargets.clear();
     lastReconciledGeneration = 0;
     return;
   }
   const prefix = `${comboId}\0`;
-  for (const key of targetCooldowns.keys()) {
-    if (key.startsWith(prefix)) targetCooldowns.delete(key);
+  if (targetKeys !== undefined) {
+    targetCooldowns.clearPersisted([...targetKeys].map(key => `${prefix}${key}`));
+    return;
   }
+  targetCooldowns.clearPersisted([...targetCooldowns.keys()].filter(key => key.startsWith(prefix)));
 }
 
 export type ComboFailureDecision = "hop" | "stop";
 export type ComboFailureCooldownScope = "none" | "target" | "provider";
 
-function normalizedFailureCode(code?: string | null): string {
+function normalizedFailureCode(code?: string | number | null): string {
+  if (typeof code === "number") return Number.isFinite(code) ? String(code) : "";
   return code?.trim().toLowerCase().replaceAll("-", "_") ?? "";
+}
+
+/** Parse one bounded error body or single SSE data frame into its root record. */
+function parseErrorEnvelope(message: string): Record<string, unknown> | undefined {
+  if (message.length > 16_384) return undefined;
+  let text = message.trim();
+  const proxyPrefix = /^Provider error \d{3}: /.exec(text);
+  if (proxyPrefix) text = text.slice(proxyPrefix[0].length).trim();
+  if (text.startsWith("data:") && !text.includes("\n")) text = text.slice("data:".length).trim();
+  try {
+    const payload: unknown = JSON.parse(text);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+    return payload as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The one error record an envelope carries: its own `error`, else the root when that root states
+ * the failure itself. HTTP consumption and the SSE preflight both select through here so the two
+ * transports cannot disagree about which record speaks.
+ *
+ * A `response.error` alone is deliberately not a carrier here. Under a bare frame it is not an
+ * error event at all, so reading it on HTTP only made the same envelope hop on one transport and
+ * stop on the other; leaving it unread is the behavior both transports had.
+ */
+export function envelopeErrorRecord(root: Record<string, unknown>): Record<string, unknown> | undefined {
+  const error = root.error;
+  if (error !== null && typeof error === "object" && !Array.isArray(error)) {
+    const record = { ...(error as Record<string, unknown>) };
+    if (typeof record.detail !== "string" && typeof root.detail === "string") {
+      record.detail = root.detail;
+    }
+    return record;
+  }
+  if (typeof root.message === "string" || typeof root.detail === "string") {
+    return root;
+  }
+  return undefined;
+}
+
+/** Parse one bounded error record from an HTTP 400 body or a single SSE data frame. */
+export function http400ErrorRecord(message: string): Record<string, unknown> | undefined {
+  const root = parseErrorEnvelope(message);
+  return root ? envelopeErrorRecord(root) : undefined;
+}
+
+/** A record's own structured code as a string; blank, absent and non-finite values state none. */
+export function envelopeRecordCode(record: Record<string, unknown> | undefined): string | undefined {
+  if (!record) return undefined;
+  const code = record.code;
+  if (typeof code === "number") {
+    return Number.isFinite(code) ? String(code) : undefined;
+  }
+  return typeof code === "string" && code.trim() !== "" ? code : undefined;
+}
+
+/**
+ * The envelope root's own structured code, when it states one beside a nested record.
+ *
+ * The nested record is what normalization selects for display and classification, so this is
+ * the only place a root verdict survives. Numeric codes are stringified the way the decision
+ * normalizes them. An absent, empty or whitespace-only code is no verdict at all.
+ */
+export function upstreamEnvelopeRootCode(message: string): string | undefined {
+  return envelopeRecordCode(parseErrorEnvelope(message));
+}
+
+/** Check whether a parsed error record or raw diagnostic text represents a malformed response_format. */
+export function isMalformedResponseFormatRecord(record?: Record<string, unknown>, rawText?: string): boolean {
+  const fields = record
+    ? [record.message, record.detail].filter((value): value is string => typeof value === "string")
+    : [];
+  if (rawText) fields.push(rawText);
+  return fields.some(detail =>
+    /\binvalid schema(?: for)? response_format\b/i.test(detail)
+    || /\bresponse_format(?:\.[a-z_]+)*\s+must be (?:one of|valid|a valid)\b/i.test(detail));
+}
+
+/** Identify known malformed structured-output diagnostics that must remain terminal. */
+export function isMalformedResponseFormatRequest(status: number, message: string): boolean {
+  if (status !== 400) return false;
+  return isMalformedResponseFormatRecord(http400ErrorRecord(message), message);
+}
+
+/** Check whether a parsed error record matches OpenRouter's uncoded numeric-400 opaque wrapper. */
+export function isOpenRouterOpaque400Record(record?: Record<string, unknown>): boolean {
+  if (!record) return false;
+  const metadata = record.metadata;
+  const errorType = record.type === "error" ? undefined : record.type;
+  return record.message === "Provider returned error"
+    && (record.code === 400 || record.code === "400")
+    && errorType === undefined
+    && metadata !== null && typeof metadata === "object" && !Array.isArray(metadata)
+    && (metadata as Record<string, unknown>).raw === "ERROR";
+}
+
+/** Recognize OpenRouter's uncoded numeric-400 wrapper for an opaque provider failure. */
+export function isOpenRouterOpaque400Envelope(message: string): boolean {
+  const root = parseErrorEnvelope(message);
+  return !!root && isOpenRouterOpaque400EnvelopeRoot(root);
+}
+
+/**
+ * The same verdict for an already parsed envelope root, which is what the SSE preflight holds.
+ * Both transports entering here is what keeps their answers equal.
+ */
+export function isOpenRouterOpaque400EnvelopeRoot(root: Record<string, unknown>): boolean {
+  return isOpenRouterOpaque400Record(envelopeErrorRecord(root)) && !envelopeRootStatesVerdict(root);
+}
+
+/**
+ * Root codes that state a request verdict of their own, so the record beside them does not
+ * speak for the envelope.
+ *
+ * Membership is a correctness question, not a formatting one: an equality test against `"400"`
+ * made every other root code -- including a blank one and the codes that are ordinary combo hop
+ * signals -- suppress the opaque verdict, so HTTP stopped on failures SSE advanced past. Each
+ * entry here is a code `comboFailureDecision` reaches its terminal arms with when read alone.
+ * Content refusals are the shared {@link isTerminalRefusalCode} set; the post-send codes are the
+ * ones {@link isNonReplayableUpstreamCode} owns; the rest are the generic request verdicts and the
+ * origin's own refusal.
+ */
+const ROOT_VERDICT_CODES = new Set([
+  "origin_rejected",
+  "content_policy_violation",
+  "context_length_exceeded",
+  "invalid_request_error",
+  "client_closed_request",
+  "client_cancelled",
+]);
+
+/** A root code that is itself a hard stop or terminal request verdict; blank means "no verdict". */
+function rootCodeStatesVerdict(code: string): boolean {
+  const normalized = normalizedFailureCode(code);
+  return ROOT_VERDICT_CODES.has(normalized)
+    || isTerminalRefusalCode(normalized)
+    || isNonReplayableUpstreamCode(normalized);
+}
+
+/**
+ * Does the envelope root name its own verdict? A non-`"error"` type and any terminal root code do;
+ * a blank, absent, numeric-`400` or hop-signal code does not, so the nested record keeps speaking.
+ */
+function envelopeRootStatesVerdict(root: Record<string, unknown>): boolean {
+  const { type } = root;
+  if (type !== undefined && type !== null && type !== "error") return true;
+  const code = envelopeRecordCode(root);
+  return code !== undefined && rootCodeStatesVerdict(code);
+}
+
+/** Check whether an uncoded numeric 400 is an opaque OpenRouter failure that may safely advance without cooling. */
+function isUncodedUpstream400(
+  status: number,
+  message: string,
+  code?: string | number | null,
+  options?: {
+    malformedResponseFormat?: boolean;
+    openRouterOpaque400?: boolean;
+  },
+): boolean {
+  const normalized = normalizedFailureCode(code);
+  if (status !== 400 || (normalized !== "" && normalized !== "400")) return false;
+  const malformed = options?.malformedResponseFormat !== undefined
+    ? options.malformedResponseFormat
+    : isMalformedResponseFormatRequest(status, message);
+  if (malformed) return false;
+  return options?.openRouterOpaque400 !== undefined
+    ? options.openRouterOpaque400
+    : isOpenRouterOpaque400Envelope(message);
+}
+
+/**
+ * xAI can reject a model/account effort rung with this exact vendor envelope. It is target-local
+ * evidence for a combo: the same model may accept a lower rung, or a later target may accept the
+ * request. Keep the match exact so unrelated invalid arguments stay terminal.
+ */
+const EXACT_EFFORT_COMPATIBLE_CODES = new Set(["", "invalid_request_error", "invalid_argument"]);
+const EXACT_EFFORT_COMPATIBLE_TYPES = new Set(["", "invalid_request_error", "upstream_error"]);
+
+function hasIncompatibleDiagnosticCarrier(val: unknown, depth = 0): boolean {
+  if (val === undefined || val === null) return false;
+  if (depth > 8) return true;
+  if (Array.isArray(val)) {
+    if (val.length > 32) return true;
+    for (const item of val) {
+      if (hasIncompatibleDiagnosticCarrier(item, depth + 1)) return true;
+    }
+    return false;
+  }
+  if (typeof val === "string") {
+    try {
+      const parsed = JSON.parse(val);
+      if (parsed && typeof parsed === "object") {
+        return hasIncompatibleDiagnosticCarrier(parsed, depth + 1);
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  }
+  if (typeof val === "object") {
+    const rec = val as Record<string, unknown>;
+    if (rec.param !== undefined && rec.param !== null) {
+      if (typeof rec.param !== "string") return true;
+      const param = rec.param.trim().toLowerCase();
+      if (param.length > 0 && param !== "reasoning_effort" && param !== "reasoning.effort") return true;
+    }
+    if (rec.code !== undefined && rec.code !== null) {
+      if (typeof rec.code !== "string") return true;
+      if (!EXACT_EFFORT_COMPATIBLE_CODES.has(normalizedFailureCode(rec.code))) return true;
+    }
+    if (rec.type !== undefined && rec.type !== null) {
+      if (typeof rec.type !== "string") return true;
+      if (!EXACT_EFFORT_COMPATIBLE_TYPES.has(normalizedFailureCode(rec.type))) return true;
+    }
+    if (rec.error !== undefined && rec.error !== null) {
+      if (hasIncompatibleDiagnosticCarrier(rec.error, depth + 1)) return true;
+    }
+    if (rec.response !== undefined && rec.response !== null) {
+      if (hasIncompatibleDiagnosticCarrier(rec.response, depth + 1)) return true;
+    }
+    if (rec.last_error !== undefined && rec.last_error !== null) {
+      if (hasIncompatibleDiagnosticCarrier(rec.last_error, depth + 1)) return true;
+    }
+    if (rec.details !== undefined && rec.details !== null) {
+      if (hasIncompatibleDiagnosticCarrier(rec.details, depth + 1)) return true;
+    }
+    if (rec.detail !== undefined && rec.detail !== null) {
+      if (hasIncompatibleDiagnosticCarrier(rec.detail, depth + 1)) return true;
+    }
+    if (rec.errors !== undefined && rec.errors !== null) {
+      if (hasIncompatibleDiagnosticCarrier(rec.errors, depth + 1)) return true;
+    }
+    if (rec.message !== undefined && rec.message !== null) {
+      if (typeof rec.message !== "string" || rec.message !== "Invalid reasoning effort.") return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isExactInvalidReasoningEffortRefusal(status: number, message: string, code?: string | null): boolean {
+  if (status !== 400 || message.length > 16_384) return false;
+  if (code !== undefined && code !== null && typeof code !== "string") return false;
+  const outerCode = normalizedFailureCode(code);
+  if (!EXACT_EFFORT_COMPATIBLE_CODES.has(outerCode)) return false;
+  if (isHardPolicyOrOriginRefusal(message) || hasConflictingReasoningEffortCode(message)) return false;
+  let text = message.trim();
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (text.startsWith("Provider error 400: ")) text = text.slice("Provider error 400: ".length).trim();
+    if (text.startsWith("data:") && !text.includes("\n")) text = text.slice("data:".length).trim();
+    let payload: unknown;
+    try { payload = JSON.parse(text); } catch { return false; };
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+    const root = payload as Record<string, unknown>;
+    if (root.code !== undefined && root.code !== null && typeof root.code !== "string") return false;
+    if (root.type !== undefined && root.type !== null && typeof root.type !== "string") return false;
+    if (root.message !== undefined && root.message !== null && typeof root.message !== "string") return false;
+    if (root.param !== undefined && root.param !== null) {
+      if (typeof root.param !== "string") return false;
+      const param = root.param.trim().toLowerCase();
+      if (param !== "reasoning_effort" && param !== "reasoning.effort") return false;
+    }
+    const rootCode = normalizedFailureCode(root.code as string | undefined);
+    const rootType = normalizedFailureCode(root.type as string | undefined);
+    if (!EXACT_EFFORT_COMPATIBLE_CODES.has(rootCode)) return false;
+    if (!EXACT_EFFORT_COMPATIBLE_TYPES.has(rootType)) return false;
+    if (root.response !== undefined && root.response !== null) return false;
+    if (root.last_error !== undefined && root.last_error !== null) return false;
+    if (hasIncompatibleDiagnosticCarrier(root.details)) return false;
+    if (hasIncompatibleDiagnosticCarrier(root.detail)) return false;
+    if (hasIncompatibleDiagnosticCarrier(root.errors)) return false;
+    if (rootCode === "invalid_argument"
+      && root.error === "Invalid reasoning effort."
+      && (root.type === undefined || root.type === "invalid_request_error")
+      && (root.param === undefined || root.param === "reasoning_effort" || root.param === "reasoning.effort")) {
+      if (root.message !== undefined && root.message !== null && root.message !== "Invalid reasoning effort.") return false;
+      return true;
+    }
+    const error = root.error;
+    if (!error || typeof error !== "object" || Array.isArray(error)) return false;
+    const record = error as Record<string, unknown>;
+    if (record.code !== undefined && record.code !== null && typeof record.code !== "string") return false;
+    if (record.type !== undefined && record.type !== null && typeof record.type !== "string") return false;
+    if (record.message !== undefined && record.message !== null && typeof record.message !== "string") return false;
+    if (record.error !== undefined && record.error !== null && typeof record.error !== "string") return false;
+    if (record.param !== undefined && record.param !== null) {
+      if (typeof record.param !== "string") return false;
+      const param = record.param.trim().toLowerCase();
+      if (param !== "reasoning_effort" && param !== "reasoning.effort") return false;
+    }
+    if (root.param !== undefined && root.param !== null && record.param !== undefined && record.param !== null) {
+      if (root.param.trim().toLowerCase() !== record.param.trim().toLowerCase()) return false;
+    }
+    const errorCode = normalizedFailureCode(record.code as string | undefined);
+    const errorType = normalizedFailureCode(record.type as string | undefined);
+    if (!EXACT_EFFORT_COMPATIBLE_CODES.has(errorCode)) return false;
+    if (!EXACT_EFFORT_COMPATIBLE_TYPES.has(errorType)) return false;
+    if (record.response !== undefined && record.response !== null) return false;
+    if (record.last_error !== undefined && record.last_error !== null) return false;
+    if (hasIncompatibleDiagnosticCarrier(record.details)) return false;
+    if (hasIncompatibleDiagnosticCarrier(record.detail)) return false;
+    if (hasIncompatibleDiagnosticCarrier(record.errors)) return false;
+    if (record.type === "upstream_error" && typeof record.message === "string"
+      && record.message.startsWith("Provider error 400: ")
+      && EXACT_EFFORT_COMPATIBLE_CODES.has(errorCode)) {
+      text = record.message;
+      continue;
+    }
+    if (root.type === "upstream_error" && typeof root.message === "string"
+      && root.message.startsWith("Provider error 400: ")
+      && EXACT_EFFORT_COMPATIBLE_CODES.has(rootCode)) {
+      text = root.message;
+      continue;
+    }
+    if (root.message !== undefined && root.message !== null && root.message !== "Invalid reasoning effort.") return false;
+    if (record.error !== undefined && record.error !== null && record.error !== "Invalid reasoning effort.") return false;
+    return record.type === "invalid_request_error"
+      && record.message === "Invalid reasoning effort."
+      && EXACT_EFFORT_COMPATIBLE_CODES.has(errorCode)
+      && (record.param === undefined || record.param === "reasoning_effort" || record.param === "reasoning.effort");
+  }
+  return false;
 }
 
 /**
@@ -775,11 +794,37 @@ const ACCOUNT_EXHAUSTION_CODES = new Set(["usage_limit_exceeded", "usage_limit_r
 // Token-plan windows (Alibaba's DeepSeek/Qwen plans) report "Your token-plan 1-week quota has been
 // exhausted" (#5494). The match is anchored to that phrasing: a looser "quota ... exhausted" would
 // also catch per-minute limits, and this arm outranks the transient rate-limit duration.
-const ACCOUNT_EXHAUSTION_TEXT = /usage limit (?:has been )?reached|token-plan\s+\S+\s+quota has been exhausted/;
+const ACCOUNT_EXHAUSTION_TEXT = /usage limit (?:has been )?reached|token-plan\s+\S+\s+quota has been exhausted|(?:account|weekly|monthly|daily)\s*(?:usage\s+)?quota (?:(?:has been |is )?exhausted|exceeded)/i;
 
-function isAccountWindowExhausted(message: string, code?: string | null): boolean {
-  return ACCOUNT_EXHAUSTION_CODES.has(normalizedFailureCode(code))
-    || ACCOUNT_EXHAUSTION_TEXT.test(message.toLowerCase());
+/**
+ * Determines whether an error signals that an account's quota or usage window has been exhausted.
+ *
+ * Explicit error codes (`usage_limit_exceeded`, `insufficient_quota`, etc.) are always authoritative.
+ * For HTTP 400 (Bad Request), prose alone is not authoritative because client validation errors
+ * may echo prompt contents or parameter values containing quota-related words.
+ *
+ * @param message The error message text.
+ * @param code The normalized or raw error code.
+ * @param status The HTTP status code, if known.
+ * @returns True if the failure represents an account window exhaustion.
+ */
+function isAccountWindowExhausted(
+  message: string,
+  code?: string | null,
+  status?: number,
+): boolean {
+  const normalized = normalizedFailureCode(code);
+  if (ACCOUNT_EXHAUSTION_CODES.has(normalized) || normalized === "insufficient_quota") {
+    return true;
+  }
+  // On HTTP 400 (Bad Request / parameter validation), prose alone is not authoritative evidence
+  // of account quota exhaustion because validation errors may echo user prompts or parameter values
+  // quoting "quota exhausted". An authoritative account exhaustion verdict on 400 requires a
+  // structured exhaustion code.
+  if (status === 400 || status === 422) {
+    return false;
+  }
+  return ACCOUNT_EXHAUSTION_TEXT.test(message.toLowerCase());
 }
 
 function isProviderScopedQuotaCap(
@@ -787,6 +832,7 @@ function isProviderScopedQuotaCap(
   message: string,
   code?: string | null,
 ): boolean {
+  if (status === 400 || status === 422) return false; // Validation prose may reflect the caller's input.
   const normalizedCode = normalizedFailureCode(code);
   const text = message.toLowerCase();
   if (
@@ -797,6 +843,12 @@ function isProviderScopedQuotaCap(
   }
   return text.includes("err_free_prompt_cap")
     || (text.includes("free tier") && text.includes("single request"));
+}
+
+/** A structured account-window exhaustion code; prose never qualifies (a request can echo it). */
+function hasAccountExhaustionCode(code?: string | null): boolean {
+  const normalized = normalizedFailureCode(code);
+  return ACCOUNT_EXHAUSTION_CODES.has(normalized) || normalized === "insufficient_quota";
 }
 
 /**
@@ -811,7 +863,7 @@ function isRequestLocalFreePromptCap(
   message: string,
   code?: string | null,
 ): boolean {
-  if (status !== 400) return false;
+  if (status !== 400 && status !== 422) return false;
   const text = message.toLowerCase();
   if (normalizedFailureCode(code) === "free_rate_limited") return true;
   if (text.includes("err_free_prompt_cap")) return true;
@@ -832,6 +884,9 @@ const REQUEST_SHAPE_FAILURE_CODES = new Set([
   // A route that cannot read the request's media (image input to a text-only CLI route) is
   // healthy for every other request, so cooling it would only block unrelated turns.
   "unsupported_input_modality",
+  // A request whose token cap was reached before output was produced is request-specific;
+  // the candidate remains healthy for subsequent requests with larger limits.
+  "zero_output_token_limit",
 ]);
 
 /** Credential/billing failures that every target sharing the provider inherits. */
@@ -852,6 +907,7 @@ const PROVIDER_SCOPED_FAILURE_CODES = new Set([
  * Image rejection requires `param: input` and an exact model-scoped prefix.
  */
 function isRequestLocalTargetIncompatibility(status: number, message: string, code?: string | null): boolean {
+  if (isExactInvalidReasoningEffortRefusal(status, message, code)) return true;
   if (status !== 400 || message.length > 16_384) return false;
   const genericCodes = new Set(["", "invalid_request_error", "unsupported_parameter", "unsupported_value"]);
   if (!genericCodes.has(normalizedFailureCode(code))) return false;
@@ -861,16 +917,20 @@ function isRequestLocalTargetIncompatibility(status: number, message: string, co
     let payload: unknown;
     try { payload = JSON.parse(text); } catch { return false; }
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
-    // A target can demand a different request SHAPE than the caller sent. The ChatGPT forward
-    // backend answers a non-stream body with `{detail:"Stream must be set to true"}`, which says
-    // nothing about the next combo target -- the relays accept the same body as-is. Hop instead of
-    // stopping there, and (via comboFailureCooldownScope) do not cool a rung for a shape refusal.
-    const detail = (payload as Record<string, unknown>).detail;
-    if (typeof detail === "string" && /stream\s+must\s+be\s+set\s+to\s+true/i.test(detail)) return true;
-    const error = (payload as Record<string, unknown>).error;
+    const root = payload as Record<string, unknown>;
+    if (root.code !== undefined && root.code !== null && typeof root.code !== "string") return false;
+    if (root.type !== undefined && root.type !== null && typeof root.type !== "string") return false;
+    if (root.param !== undefined && root.param !== null && typeof root.param !== "string") return false;
+    const rootCode = normalizedFailureCode(root.code as string | undefined);
+    if (!genericCodes.has(rootCode)) return false;
+    if (root.type !== undefined && root.type !== null && root.type !== "invalid_request_error" && root.type !== "upstream_error") return false;
+    const error = root.error;
     if (!error || typeof error !== "object" || Array.isArray(error)) return false;
     const e = error as Record<string, unknown>;
     if (e.code !== undefined && e.code !== null && typeof e.code !== "string") return false;
+    if (root.param !== undefined && root.param !== null && typeof e.param === "string") {
+      if (root.param.trim().toLowerCase() !== e.param.trim().toLowerCase()) return false;
+    }
     const errorCode = normalizedFailureCode(typeof e.code === "string" ? e.code : undefined);
     if (!genericCodes.has(errorCode) || typeof e.message !== "string") return false;
     if (e.type !== "invalid_request_error" && e.type !== "upstream_error") return false;
@@ -993,13 +1053,19 @@ function isResponseFormatCapabilityRefusal(
   return false;
 }
 
+/** Return the narrowest cooldown scope supported by this target's failure evidence. */
 export function comboFailureCooldownScope(
   status: number,
   message: string,
-  options?: { code?: string | null },
+  options?: {
+    code?: string | number | null;
+    malformedResponseFormat?: boolean;
+    openRouterOpaque400?: boolean;
+  },
 ): ComboFailureCooldownScope {
-  const code = normalizedFailureCode(options?.code);
-  if (isAnthropicBillingFailure(status, message, options?.code)) return "provider";
+  const rawCode = typeof options?.code === "number" ? String(options.code) : options?.code;
+  const code = normalizedFailureCode(rawCode);
+  if (isAnthropicBillingFailure(status, message, rawCode)) return "provider";
   // Request-shape refusals first: an oversized request must not cool a healthy target.
   // A native transport can surface a zero-output model overflow as a generic
   // upstream_server_error carrying precise context-window prose, so consult the bounded
@@ -1007,19 +1073,23 @@ export function comboFailureCooldownScope(
   if (
     status === 413
     || REQUEST_SHAPE_FAILURE_CODES.has(code)
-    || isRequestLocalFreePromptCap(status, message, options?.code)
-    || isProviderTargetContextOverflow(status, message, options?.code)
+    || isRequestLocalFreePromptCap(status, message, rawCode)
+    || isProviderTargetContextOverflow(status, message, rawCode)
     || isDefiniteContextOverflow(status, message)
-    || isRequestLocalTargetIncompatibility(status, message, options?.code)
+    || isRequestLocalTargetIncompatibility(status, message, rawCode)
     // A capability gap says the target is healthy and the request did not fit it, which is the
     // same reason every other entry here refuses to cool a target.
-    || isResponseFormatCapabilityRefusal(status, message, options?.code)
+    || isResponseFormatCapabilityRefusal(status, message, rawCode)
   ) return "none";
-  if (isProviderScopedQuotaCap(status, message, options?.code)) return "provider";
+  if (isProviderScopedQuotaCap(status, message, rawCode)) return "provider";
   // A rejected or unpaid credential is provider-wide evidence: every target that routes
   // through the same provider row carries the same key and will fail identically.
   if (status === 401 || status === 402 || status === 403) return "provider";
   if (PROVIDER_SCOPED_FAILURE_CODES.has(code)) return "provider";
+  // OpenRouter's opaque numeric-code wrapper may be target-specific (for example a gateway
+  // rejecting a model's translated payload). It may advance the combo, but says nothing about
+  // target health and must not quarantine the target.
+  if (isUncodedUpstream400(status, message, rawCode, options)) return "none";
   return "target";
 }
 
@@ -1056,68 +1126,6 @@ function isProviderTargetContextOverflow(
   if (text.includes("invalid_request_prompt_too_long")) return true;
   return normalizedCode === "5059"
     && /\bprompt\s+\d+\s*>\s*\d+\s+maximum context length\b/i.test(message);
-}
-
-  /** A status can carry a verdict about the REQUEST; 401/403/429 speak about the credential. */
-const CONTEXT_VERDICT_STATUSES: ReadonlySet<number> = new Set([400, 413, 422]);
-
-/** Phrases a provider emits when the input does not fit this model's context window. */
-const DEFINITE_CONTEXT_OVERFLOW_PHRASES = [
-  "exceeds the context window",
-  "exceed the context window",
-  "context window exceeded",
-  "context length exceeded",
-  "maximum context length",
-  "maximum context window",
-  "too many tokens",
-];
-const MAX_CONTEXT_OVERFLOW_ENVELOPES = 4;
-
-function isDefiniteContextOverflowMessage(text: string): boolean {
-  const normalized = text.toLowerCase();
-  return normalized === "context_length_exceeded"
-    || DEFINITE_CONTEXT_OVERFLOW_PHRASES.some(phrase => normalized.includes(phrase));
-}
-
-/**
- * Confirm a context overflow from the provider MESSAGE rather than from a code token that
- * merely appears somewhere in the envelope. An upstream controls both fields and can emit a
- * contradictory pair -- `context_length_exceeded` beside `Unsupported parameter: user` -- and
- * that is not evidence the turn is too large for this model. `classifyError` reads the whole
- * blob, which is exactly the looseness this must not inherit.
- *
- * A JSON-shaped body that fails to parse is truncated or corrupt, not prose: `classificationText`
- * is capped at 500 characters by `normalizeUpstreamErrorText` before it reaches this function, so
- * a long envelope arrives here as a JSON prefix. Reading that prefix as plain text would let an
- * arbitrary field that happens to sit in the first 500 bytes authorize a hop, so it fails closed.
- *
- * Only the exact proxy wrapper is unwrapped, within a fixed envelope budget and 16,384 characters.
- * Exported for the sidecar loops, which classify their own provider failures with the same rule.
- */
-export function isDefiniteContextOverflow(status: number, message: string): boolean {
-  if (!CONTEXT_VERDICT_STATUSES.has(status) && status < 500) return false;
-  if (message.length > 16_384) return false;
-  let text = message.trim();
-  for (let unwrapped = 0; unwrapped <= MAX_CONTEXT_OVERFLOW_ENVELOPES; unwrapped += 1) {
-    const providerPrefix = /^Provider error \d{3}:\s*/.exec(text);
-    if (providerPrefix) text = text.slice(providerPrefix[0].length).trim();
-    if (!text.startsWith("{")) return isDefiniteContextOverflowMessage(text);
-    if (unwrapped === MAX_CONTEXT_OVERFLOW_ENVELOPES) return false;
-    let payload: unknown;
-    try { payload = JSON.parse(text); } catch { return false; }
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
-    const record = payload as Record<string, unknown>;
-    const response = record.response && typeof record.response === "object" && !Array.isArray(record.response)
-      ? record.response as Record<string, unknown>
-      : undefined;
-    const source = [record.error, response?.error, response?.last_error, record.last_error, record]
-      .find((candidate): candidate is Record<string, unknown> =>
-        !!candidate && typeof candidate === "object" && !Array.isArray(candidate)
-        && typeof (candidate as Record<string, unknown>).message === "string");
-    if (!source) return false;
-    text = (source.message as string).trim();
-  }
-  return false;
 }
 
 const CODEX_ACCOUNT_MODEL_REFUSAL = /^The '[^']{1,256}' model is not supported when using Codex with a ChatGPT account\.$/;
@@ -1194,38 +1202,69 @@ export function codexAccountModelRefusal(
   return codexAccountModelRefusalPayload(status, payload);
 }
 
-/** Narrow 400 capacity verdicts are target-local, not malformed requests. */
-const TARGET_CAPACITY_CODES = new Set([
-  "capacity",
-  "capacity_exceeded",
-  "capacity_reached",
-  "at_capacity",
-]);
-function isTargetCapacityRejection(status: number, message: string, code?: string | null): boolean {
-  const normalizedCode = normalizedFailureCode(code);
-  if (TARGET_CAPACITY_CODES.has(normalizedCode)) return true;
-  if (status !== 400) return false;
-  return /^(?:provider error 400:\s*)?(?:capacity|at capacity|capacity reached|capacity exceeded)[.!]?$/i
-    .test(message.trim());
-}
+/**
+ * Decide whether a zero-output combo failure can move to another eligible target.
+ *
+ * `rootCode` is the envelope root's own structured code when the record `code` came from is a
+ * nested one. Told about both, this applies the same rule for every transport: each code must
+ * authorize the hop on its own, so a root hard stop is never hidden behind a retryable record
+ * and a retryable pair is not stopped merely because the envelope states them twice.
+ */
 export function comboFailureDecision(
   status: number,
   message: string,
-  options?: { code?: string | null; codexModelRefusal?: CodexAccountModelRefusal; failedAdapter?: string },
+  options?: {
+    code?: string | number | null;
+    /** The envelope root's own code when it differs from `code`; absent or blank states none. */
+    rootCode?: string | number | null;
+    codexModelRefusal?: CodexAccountModelRefusal;
+    failedAdapter?: string;
+    /** The caller proved the failure is an adapter-normalized plan refusal (`isModelNotInPlanRefusal`). */
+    verifiedPlanRefusal?: boolean;
+    malformedResponseFormat?: boolean;
+    openRouterOpaque400?: boolean;
+  },
+): ComboFailureDecision {
+  const rootRawCode = typeof options?.rootCode === "number" ? String(options.rootCode) : options?.rootCode;
+  const nestedRawCode = typeof options?.code === "number" ? String(options.code) : options?.code;
+  const rootCode = normalizedFailureCode(rootRawCode);
+  const nestedCode = normalizedFailureCode(nestedRawCode);
+  if (rootCode !== "" && rootCode !== nestedCode) {
+    if (nestedCode === "") return decideComboFailure(status, message, { ...options, code: rootRawCode });
+    const rootDecision = decideComboFailure(status, message, { ...options, code: rootRawCode });
+    if (rootDecision === "stop") return "stop";
+    return decideComboFailure(status, message, { ...options, code: nestedRawCode }) === "hop"
+      ? "hop" : "stop";
+  }
+  return decideComboFailure(status, message, options);
+}
+
+function decideComboFailure(
+  status: number,
+  message: string,
+  options?: {
+    code?: string | number | null;
+    codexModelRefusal?: CodexAccountModelRefusal;
+    failedAdapter?: string;
+    verifiedPlanRefusal?: boolean;
+    malformedResponseFormat?: boolean;
+    openRouterOpaque400?: boolean;
+  },
 ): ComboFailureDecision {
   if (status === 499) return "stop";
   if (message.toLowerCase().includes("origin_rejected")) return "stop";
   // Structured form of the same hard refusal. The prose test above misses it when the origin
   // reports the code out of band, and every hop rule below -- including the context-overflow
   // one -- must stay subordinate to it.
-  if (normalizedFailureCode(options?.code) === "origin_rejected") return "stop";
+  const rawCode = typeof options?.code === "number" ? String(options.code) : options?.code;
+  if (normalizedFailureCode(rawCode) === "origin_rejected") return "stop";
   // The origin may already be executing this turn (the Codex WebSocket relay sent the create
   // frame and never saw a response event). Hopping would send the same request to a second
   // target while the first may still be generating; the honest status goes to the client.
-  if (isNonReplayableUpstreamCode(options?.code)) return "stop";
+  if (isNonReplayableUpstreamCode(rawCode)) return "stop";
   // Cyber policy is a hard non-retryable refusal — honor structured code even when
   // classificationText was truncated before the JSON code field.
-  if (isCyberPolicyCode(options?.code)) return "stop";
+  if (isCyberPolicyCode(rawCode)) return "stop";
   // HTTP consumers retain hard codes before truncation; SSE metadata owns its selected carrier.
   if (options?.codexModelRefusal === undefined && codexAccountModelRefusalHardStopCode(status, message)) return "stop";
   const modelRefusal = status === 400
@@ -1236,14 +1275,13 @@ export function comboFailureDecision(
   // however: another provider/model in the declared combo can still serve the request.
   // Require structured lifecycle code or explicit model+lifecycle prose so unrelated
   // application-level 410 responses remain fail-closed.
-  if (isModelLifecycleGone(status, message, options?.code)) return "hop";
+  if (isModelLifecycleGone(status, message, rawCode)) return "hop";
   const error = classifyError(status, "upstream_error", message);
   if (isCyberPolicyCode(error.code)) return "stop";
-  if (isTargetCapacityRejection(status, message, options?.code)) return "hop";
   // A provider can expose its own target hard cap with a non-semantic vendor code
   // (for example 5059 + invalid_request_prompt_too_long). That is evidence that this
   // target is too small, not that every later combo target is incapable of serving it.
-  if (isProviderTargetContextOverflow(status, message, options?.code)) return "hop";
+  if (isProviderTargetContextOverflow(status, message, rawCode)) return "hop";
   // A definite context-window refusal is target-local inside a heterogeneous combo: this model
   // cannot hold the turn, but a later target may have a larger window. Two boundaries keep this
   // safe. It is reached only after cancellation, structured origin/cyber refusals and
@@ -1258,8 +1296,8 @@ export function comboFailureDecision(
   //
   // This MUST be tested before the generic stop list below. Our own refusal message says
   // "context window" -- that is what it refuses on -- and the classifier remaps that phrase,
-  // so checking the stop list first swallowed the signal and ended the chain. An UPSTREAM
-  // `context_length_exceeded` carries no admission code and still falls through to stop.
+  // so checking the stop list first swallowed the signal and ended the chain. Confirmed
+  // upstream context refusals already took the bounded message-classification hop above.
   //
   // Matched on the STRUCTURED code only, which classifyError now preserves for our own
   // refusal. A raw substring test would additionally let any upstream override a terminal
@@ -1270,41 +1308,56 @@ export function comboFailureDecision(
   // an upstream already controls other hop signals (429, 5xx), and traversal is finite: policy
   // tries each candidate once via `tried`, and combo excludes each attempted target. So this is
   // structured-code-only, not provably local.
-  if (options?.code === "input_admission_refused" || error.code === "input_admission_refused") {
+  if (rawCode === "input_admission_refused" || error.code === "input_admission_refused") {
     return "hop";
   }
-  if (isProviderScopedQuotaCap(status, message, options?.code || error.code)) {
+  if (isProviderScopedQuotaCap(status, message, rawCode || error.code)) {
     return "hop";
   }
   // A model-scoped rejection is target-local: this provider does not serve THIS model, which
   // says nothing about the next combo target. Structured code only, plus the explicit prose
   // form upstreams emit when they carry no code, so an unrelated 400 stays terminal.
-  const failureCode = normalizedFailureCode(options?.code || error.code);
+  const failureCode = normalizedFailureCode(rawCode || error.code);
   // The input-modality refusal is the same kind of verdict: this route cannot read the turn's
   // media, and a later target may. Its 400 would otherwise end the chain as invalid_request_error.
   if (["model_not_found", "model_unavailable", "unsupported_model", "unsupported_input_modality"].includes(failureCode)) {
     return "hop";
   }
+  // So is a plan refusal (#7684): this account's plan excludes THIS model, and it cools only the
+  // refused target because `comboFailureCooldownScope` reads a 400 as target-scoped. Unlike the
+  // codes above it is honoured only with caller-supplied provenance, never from the code alone.
+  if (failureCode === "model_not_in_plan" && options?.verifiedPlanRefusal === true) return "hop";
   if (modelRefusal === "refusal") return "hop";
   // `free_rate_limited` no longer routes through `isProviderScopedQuotaCap` (it is a
   // per-request cap, not provider-wide evidence), so keep its hop verdict explicit here.
   if (failureCode === "free_rate_limited") return "hop";
-  if (isRequestLocalTargetIncompatibility(status, message, options?.code)) return "hop";
+  if (isRequestLocalTargetIncompatibility(status, message, rawCode)) return "hop";
   // Must precede the generic `invalid_request_error` stop below, which is where this refusal
   // ended the chain: the gateway reports `type: "invalid_request_error"`, so the classifier
   // reaches that list and returns terminal before anything can ask whether the next target
   // could have served the request (#4903).
-  if (isResponseFormatCapabilityRefusal(status, message, options?.code)) return "hop";
-  if (isAnthropicBillingFailure(status, message, options?.code)) return "hop";
+  if (isResponseFormatCapabilityRefusal(status, message, rawCode)) return "hop";
+  if (isAnthropicBillingFailure(status, message, rawCode)) return "hop";
   // Kiro's body validator rejects the request for the identity it was routed under. The account
   // layer rotates logins first; this is the no-alternate case, so the next combo target is the
   // only remaining chance to serve the turn. Only a caller that knows the failed target is a Kiro
   // adapter grants it (the words alone prove nothing for another provider); it must precede the
   // generic invalid_request_error stop.
   if (options?.failedAdapter === "kiro" && isKiroAccountProfileRefusal(status, message)) return "hop";
+  // A structured account-window exhaustion code is provider-state evidence even inside a
+  // 400 / invalid_request_error envelope, so it must precede that stop. Exhaustion prose alone
+  // never reaches this arm: a validation error can quote quota wording back (#7625).
+  if (hasAccountExhaustionCode(rawCode)) return "hop";
+  // OpenRouter can wrap an opaque provider failure as a numeric 400 with `metadata.raw: "ERROR"`
+  // and no type. Let a heterogeneous combo try another target in this case, while keeping
+  // malformed response_format diagnostics terminal and preserving any structured code.
+  if (isUncodedUpstream400(status, message, rawCode, options)) return "hop";
   if (["origin_rejected", "context_length_exceeded", "invalid_request_error"].includes(error.code ?? "")) {
     return "stop";
   }
+  // Quota prose inside a request-validation status (400/422) is not authoritative without a
+  // structured code: the body can quote prompt or parameter text back (#7625).
+  if (error.code === "insufficient_quota" && (status === 400 || status === 422)) return "stop";
   // 402 (payment required) and 425 (too early) are provider-state signals, not verdicts about
   // the request: another combo target can still serve it.
   if ([401, 402, 403, 404, 408, 425, 429].includes(status) || status >= 500) return "hop";

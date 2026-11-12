@@ -1,4 +1,10 @@
+import { clientFacingModelText } from "../../lib/error-destination";
+import { markProxyError } from "../../lib/client-error-body";
+import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
+import { passthroughBuildErrorResponse } from "./passthrough-build-error";
 import { recoverAutoPausedAccount, rotatePassthroughKeyOn429 } from "./passthrough-key-rotation";
+import { createAutoPauseRefreshErrorMapper } from "./account-auto-pause-recovery";
+import { physicalSendAccounting } from "./deferred-send-reporter";
 import { adoptCodexWsStage, capturePassthroughAffinity } from "./passthrough-observations";
 import { spendLedgerStorageErrorResponse } from "./spend-storage-error";
 import { requestPacingOverloadResponse } from "./pacing-overload";
@@ -15,12 +21,11 @@ import type {
 import type { PreparedResponsesRequest } from "./request-prepare";
 import { CopilotAutoAdapterHandoff, type ResponsesTransport } from "./request-transport";
 import type { ResponsesEffects } from "./response-effects";
-import type { ResponsesSendBudget } from "./request-send-budget";
-import { transientSendCapFor } from "./request-send-budget";
+import { transientSendCapFor, type ResponsesSendBudget } from "./request-send-budget";
 import { renewMainQuotaDispatchForAttempt } from "../../codex/main-account-cache";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
-import { capacityWindowActive } from "../../providers/capacity-window";
 import { isLocalUpstream } from "../../lib/local-upstream";
+import { resolveConnectTimeoutMs } from "../../stall-timeout";
 import { codexSafetyBufferingFilterOptions, terminalStatusFromParsed } from "../relay";
 import { imageGenToolCallAliases } from "../responses-image-gen-repair";
 import { rememberResponseState, isBodyNonPersistable } from "../../responses/state";
@@ -48,13 +53,9 @@ import {
   createCodexAuthDispatchGuard,
 } from "../../codex/auth-context";
 import {
-  NamespaceToolCollisionError,
   restoreRoutedNamespaceCalls,
 } from "../../responses/namespace-tool-compat";
-import { restoreRoutedCustomCalls, RoutedCustomToolCompatError } from "../../responses/custom-tool-compat";
-import { XaiToolSchemaCompatibilityError } from "../../adapters/xai-tool-schema";
-import { MuseToolChoiceCompatibilityError } from "../../adapters/openai-responses/muse-tool-choice";
-import { OpenGatewayInputCompatibilityError } from "../../adapters/openai-responses/opengateway-input";
+import { restoreRoutedCustomCalls } from "../../responses/custom-tool-compat";
 import { formatErrorResponse } from "../../bridge";
 import { redactSecretString } from "../../lib/redact";
 import {
@@ -67,7 +68,6 @@ import { backfillResponsesFieldsJson } from "./responses-field-backfill";
 import type { AdapterRequest } from "../../adapters/base";
 import { isXaiResponsesDestination, resolveProviderTransport } from "../../providers/xai-transport";
 import { CODE_MODE_EXEC_TOOL_NAME } from "../../types";
-import type { OcxProviderConfig } from "../../types";
 import type { ResponsesTerminalStatus } from "../../bridge";
 import { hasPassiveAccountQuota, recordPassiveAccountQuota } from "../../providers/quota";
 import {
@@ -121,9 +121,8 @@ import type { CodexAuthContext } from "../../codex/auth-context";
 import { checkOutboundBodySize, describeOutboundBodyRefusal } from "./outbound-body-guard";
 import { streamingContextOverflowResponse } from "./context-overflow";
 import {
-  SendBudgetExhaustedError,
+  SendBudgetExhaustedError, errorDestinationLabel,
   fetchWithTransientRetry,
-  CAPACITY_RETRY_DELAYS_MS,
   applyUpstreamRecoveryInit,
   isNonReplayableResponse,
   isConnectionResetError,
@@ -140,7 +139,6 @@ import { codexFailureWindowOutcomeMeta, recordCodexUpstreamOutcome } from "../..
 import { describeUpstreamConnectFailure } from "./upstream-error";
 import type { OpaqueBlobRecoveryGuard } from "./core-opaque-recovery";
 import {
-  isOpenCodeGoDestination,
   rateLimitRetryPolicyFor,
   rateLimitRetryDelayMs,
   transientRetryPolicyFor,
@@ -150,7 +148,7 @@ import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { refreshPoolForwardAuth, refreshNativeMainForwardAuth, withClaudeNativeSession } from "./core-auth";
 import { bindRouteReasoningReplayScope } from "./core-replay";
 import type { OAuthAccessSnapshot } from "../../oauth";
-import { OAuthAccountPausedError, OAuthLoginRequiredError, OAuthTokenRefreshBusyError, publicOAuthAuthenticationErrorMessage } from "../../oauth";
+import { publicOAuthErrorPresentation, OAuthAccountPausedError, OAuthLoginRequiredError, OAuthTokenRefreshBusyError, publicOAuthAuthenticationErrorMessage } from "../../oauth";
 import { AnthropicAccountCooldownError } from "../../oauth/anthropic-routing";
 import { resolveCopilotApiBaseUrl } from "../../oauth/github-copilot";
 import {
@@ -159,130 +157,27 @@ import {
   rotateGenericOAuthAccountOn429,
   failoverAccountSnapshot,
 } from "../../oauth/generic-account-failover";
-import { observeClientFingerprint } from "../../codex/client-fingerprint-guard";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } from "../../codex/catalog/native-models";
 import {
   attemptOpaqueBlobRecovery,
-  isEncryptedFunctionOutputRejection,
-  isSelfIdentifiedOpaqueBlobRejection,
-  isUnverifiableEncryptedContentMessage,
-  noteOpaqueBlobRejectedThread,
-  retainedReasoningStreamCandidate, retainedReasoningStreamRejection,
+  isEncryptedFunctionOutputRejection, retainedReasoningStreamCandidate, retainedReasoningStreamRejection,
   outboundResponsesBodyCarriesEncryptedFunctionOutput,
-  outboundResponsesBodyCarriesOpaqueBlob,
-  prepareOpaqueBlobRecovery,
   resetStreamedOpaqueBlobLogContext,
-  shouldPreStripOpaqueBlob,
   consoleGoUploadRejectionBody,
   CONSOLE_GO_UPLOAD_RETRY_DELAY_MS,
-  reasoningEffortRejectionText,
+  refusedReasoningEffortDowngrade, withRawBodyReasoningEffort,
 } from "./core-opaque-recovery";
 import type { RequestLogContext } from "../request-log";
 import { deferProtocolSafeResetRecovery, preflightComboStreamResponse } from "./combo-stream-preflight";
-import { authorizeResendForRecovery } from "../../lib/request-resend-gate";
-import { ambiguousResendAllowanceFor, selfContainedResponsesBody } from "./reset-replay";
+import { ambiguousResendAllowanceFor, ambiguousResendAuthorizer, nativePassthroughReplayJudgmentBody, selfContainedResponsesBody } from "./reset-replay";
 import { upstreamErrorMessageFromPayload, ENCRYPTED_FUNCTION_OUTPUT_REJECTION } from "../../lib/errors";
 import { isTransientConsoleGoUploadRejection } from "../../providers/opencode-zen-rate-limit";
-import { planReasoningEffortDowngrade } from "../../providers/reasoning-metadata";
 import { unboundPoolSpendRefusalResponse } from "../workflow-refusal";
+import { createNativeContinuationDispatch } from "./native-continuation-send";
 import { guardPassthroughCompletion, parseOutboundRequestBody } from "./passthrough-completion";
 
 /** Transfer an uncommitted Copilot exchange to the existing translated pipeline without new admission. */
 export interface PassthroughAdapterHandoff { kind: "adapter-handoff" }
-import { withResponseAttestation } from "../../lib/response-attestation";
-import { guardNativeDegenerateOutput } from "./combo-degenerate-output";
-import { conversationKeyFromHeaders, noteThreadSlowHeaders } from "../ws-thread-transport";
-
-/**
- * The paced capacity ladder for one provider, or nothing when it is not opted in.
- *
- * Only the canonical OpenAI forward row earns it by default: that is the lane whose shed answers
- * ("Our servers are currently overloaded", 8% of one conversation's turns on 2026-09-23) are the
- * operator's actual complaint. OCX_CAPACITY_ABSORB_ALL=1 widens it for every provider,
- * which exists so the same path can be exercised against a local stub instead of production.
- */
-/**
- * Observers applied to an upstream stream before it is delivered, for every provider.
- *
- * Two jobs, both of them "this proxy should have said something" problems:
- *
- * 1. A conversation that called a provider DIRECTLY gets the same repetition guard combos have had
- *    since the 2-minute park patch. Without it a looping native stream (the exact shape that made
- *    a relay answer every turn with the same paragraph) was simply relayed until the client gave up.
- *    A native turn has no second row, so the guard cuts the stream and announces the verdict; the
- *    retry that follows is the client's, and the verdict is remembered for the lane so a combo
- *    serving that conversation later demotes the row the loop came from.
- * 2. Attestation: record when the origin reports a different model than the one asked for, when it
- *    answers on a lower service tier than the one configured, or when it announces a safety buffer
- *    that may serve the turn on a faster model. None of those raise an error, and none of them used
- *    to leave a trace.
- */
-function applyResponseGuards(
-  response: Response,
-  ctx: {
-    lane: string | undefined;
-    provider: string;
-    model: string;
-    configuredTier: string | undefined;
-    comboAttempt: boolean;
-    /** Marks for the latency ledger, and whether the client sent a Cookie header. */
-      timing?: { dispatchStartedAt: number; sendStartedAt: number } | undefined;
-      clientSentCookie?: boolean | undefined;
-      logCtx: { upstreamError?: string };
-      /** Called once when the upstream headers arrive, for the per-conversation slow-lane verdict. */
-      onHeaders?: ((info: { headersMs: number; lane?: string | undefined }) => void) | undefined;
-  },
-): Response {
-  if (!response.ok || !response.body) return response;
-  let guarded = response;
-  if (!ctx.comboAttempt) {
-    guarded = guardNativeDegenerateOutput(guarded, {
-      lane: ctx.lane,
-      label: ctx.provider + "/" + ctx.model,
-      onVerdict: detail => { ctx.logCtx.upstreamError = "degenerate output: " + detail; },
-    });
-  }
-  return withResponseAttestation(guarded, {
-    transport: isCodexWsUpstreamResponse(guarded) ? "ws" : "http",
-    timing: ctx.timing,
-    ...(ctx.onHeaders ? { onHeaders: ctx.onHeaders } : {}),
-    clientSentCookie: ctx.clientSentCookie,
-    requestedModel: ctx.model,
-    configuredTier: ctx.configuredTier,
-    provider: ctx.provider,
-    lane: ctx.lane,
-  });
-}
-
-/**
- * The capacity ladder's rungs for this leg.
- *
- * While the provider-scoped capacity window is active (three ladder-exhausted failures inside
- * four minutes), the ladder is trimmed to a single short rung: the window is shared knowledge
- * now, and every further request paying for five refusals against the same open window is pure
- * loss (2026-10-12: 100-409s per request, eight conversations, one hour). One short rung keeps
- * the recovery promise -- the first request after the backend recovers succeeds and the window
- * ages out four minutes behind it.
- */
-const CAPACITY_WINDOW_DELAYS_MS: readonly number[] = [4_000];
-
-function capacityAbsorbDelays(
-  providerName: string | undefined,
-  provider: OcxProviderConfig,
-): readonly number[] | undefined {
-  if (isCanonicalOpenAiForwardProvider(provider)) {
-    return providerName !== undefined && capacityWindowActive(providerName)
-      ? CAPACITY_WINDOW_DELAYS_MS
-      : CAPACITY_RETRY_DELAYS_MS;
-  }
-  return process.env.OCX_CAPACITY_ABSORB_ALL === "1" ? CAPACITY_RETRY_DELAYS_MS : undefined;
-}
-
-/** The rate-limit 429 ladder, unchanged by the capacity window. */
-function rateLimitAbsorbDelays(provider: OcxProviderConfig): readonly number[] | undefined {
-  return capacityAbsorbDelays(undefined, provider);
-}
-
 
 /** Prepares and recovers one native Responses exchange before client commitment. */
 export async function preparePassthroughExchange(
@@ -325,7 +220,7 @@ export async function preparePassthroughExchange(
     | "genericFailovers"
     | "genericFailoverLimit"
     | "applyFailoverSnapshot"
-    | "noteRoutedAttemptSend"
+    | "noteRoutedAttemptSend" | "deferPhysicalAttribution"
     | "selectionIsCurrent"
     | "requestBindings"
   >,
@@ -343,6 +238,7 @@ export async function preparePassthroughExchange(
     | "remainingTransientSendBudget"
     | "noteTransientSends"
     | "transientSendReporter"
+    | "continuationSendReporter"
     | "recoverySendAllowance"
     | "recoveryClassFor"
     | "sendBudgetExhausted"
@@ -359,8 +255,6 @@ export async function preparePassthroughExchange(
   >,
 ) {
   const { config, logCtx, options, req } = requestContext;
-  /** Marks for the latency ledger: entry, then just before the upstream send. */
-  const dispatchStartedAt = Date.now();
   const {
     route,
     toolBridgeMaps,
@@ -476,12 +370,6 @@ export async function preparePassthroughExchange(
     // adapter has applied destination-specific injection and normalization. Client-executed tool
     // authority remains bounded to the caller-owned catalog above.
     const providerExecutedCallTypes = new Set<ProviderExecutedCallType>();
-    // A conversation the origin has already refused for opaque state sends the stripped body on
-    // its FIRST send from then on, instead of paying the refusal and the rebuild on every turn.
-    // The recovery below is what makes the strip correct; doing it a turn early only removes a
-    // send the origin was going to reject, which is also one fewer physical send for a shed
-    // verdict to land on.
-    if (shouldPreStripOpaqueBlob(logCtx.conversationId)) prepareOpaqueBlobRecovery(parsed);
     let request: Awaited<ReturnType<typeof transportState.adapter.buildRequest>>;
     try {
       request = await transportState.adapter.buildRequest(parsed, {
@@ -491,21 +379,8 @@ export async function preparePassthroughExchange(
       });
     } catch (error) {
       releaseCodexAuthContextProbeLease(admissionState.authCtx);
-      // A tool catalog this proxy cannot lower onto one wire namespace is a client input error, and
-      // the rotation-rebuild and bridged paths already answer 400 for the identical throw. Rethrowing
-      // it here escaped every catch up to the Bun handler, so the same request produced an
-      // unstructured 500 — and no request log — depending only on whether a rotation ran first.
-      // Same shape for a tool_choice this proxy cannot honor: the destination rejects a schema the
-      // catalog had to drop, so the selector naming it is a client input error, not a 500.
-      if (
-        error instanceof NamespaceToolCollisionError
-        || error instanceof XaiToolSchemaCompatibilityError
-        || error instanceof RoutedCustomToolCompatError
-        || error instanceof MuseToolChoiceCompatibilityError
-        || error instanceof OpenGatewayInputCompatibilityError
-      ) {
-        return formatErrorResponse(400, "invalid_request_error", redactSecretString(error.message));
-      }
+      const refusal = passthroughBuildErrorResponse(error, route.codexAccountNamespace);
+      if (refusal) return refusal;
       throw error;
     }
     const functionRepairSchemas = isCanonicalOpenAiForwardProvider(route.provider)
@@ -593,10 +468,9 @@ export async function preparePassthroughExchange(
         for (const callType of collectProviderExecutedCallTypes(clientToolAuthorizationBody)) {
           providerExecutedCallTypes.add(callType);
         }
-        const currentOutboundCatalog = currentTurnWireToolCatalogBody(
-          outboundRequestBody,
-          replayedInputPrefixLength,
-        );
+        // Serialization drops provenance, so never slice transformed input by the raw prefix.
+        // Current wrappers were captured above; adapter-injected hosted tools are top-level.
+        const currentOutboundCatalog = { tools: outboundRequestBody?.tools };
         for (const callType of collectProviderExecutedCallTypes(currentOutboundCatalog)) {
           providerExecutedCallTypes.add(callType);
         }
@@ -860,7 +734,8 @@ export async function preparePassthroughExchange(
     // whose cancel() aborts the upstream — preventing leaked connections (RC2, passthrough path).
     const upstream = new AbortController();
     const cleanupUpstreamAbort = linkAbortSignal(upstream, options.abortSignal ?? req.signal);
-    const connectMs = config.connectTimeoutMs ?? 200_000;
+    const sendConnectMs = () => route.provider.authMode === "forward" ? resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(request.url) }) : 0;
+    const connectMs = resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(route.provider.baseUrl) });
     /**
      * This leg's transient-5xx ladder cap, from the provider's own `transientRetryOn5xx`.
      *
@@ -897,7 +772,7 @@ export async function preparePassthroughExchange(
      */
     let selfContainedJudgment: boolean | undefined;
     const requestIsSelfContained = (): boolean =>
-      selfContainedJudgment ??= selfContainedResponsesBody(parsed._rawBody);
+      selfContainedJudgment ??= selfContainedResponsesBody(nativePassthroughReplayJudgmentBody(parsed));
     /**
      * The operator's replacement grant for THIS logical request.
      *
@@ -908,6 +783,7 @@ export async function preparePassthroughExchange(
      */
     const ambiguousResend = () =>
       ambiguousResendAllowanceFor(route.provider, requestIsSelfContained, claimAmbiguousResend);
+    const authorizeAmbiguousResend = ambiguousResendAuthorizer(ambiguousResend, () => safeHostLabel(request.url));
     /**
      * The pre-header row of the stage table, asked through the one gate.
      *
@@ -915,8 +791,7 @@ export async function preparePassthroughExchange(
      * the server tree; routing the answer through `authorizeResendForRecovery` here is what
      * keeps the decision derived from the table rather than restated as a boolean.
      */
-    const claimPreHeaderResend = (): boolean =>
-      authorizeResendForRecovery("pre-header", "connection-reset", ambiguousResend()).allowed;
+    const claimPreHeaderResend = (): boolean => authorizeAmbiguousResend("pre-header");
     /**
      * The one replacement send the ambiguous rows at the end of the recovery loop may buy: an SSE
      * body that died before any output, and a Codex WebSocket that died under its create frame
@@ -926,13 +801,16 @@ export async function preparePassthroughExchange(
      * row replaces an HTTP stream, which a WS create frame is not, and the WebSocket row replaces
      * the transport that just failed.
      */
+    const copilotSendAccounting = (permit?: Parameters<typeof transientSendReporter>[0]) => physicalSendAccounting(
+      transientSendReporter(permit), route.providerName === "github-copilot" && route.provider.authMode !== "forward"
+        ? { permit, destination: () => errorDestinationLabel(request.url) } : undefined);
     const sendAmbiguousReplacement = (
       signal: AbortSignal = upstream.signal,
     ): Promise<Response> => {
       if (admissionState.authCtx.kind === "main" && admissionState.authCtx.mainQuotaDispatch) {
         admissionState.authCtx.mainQuotaDispatch = renewMainQuotaDispatchForAttempt(admissionState.authCtx.mainQuotaDispatch);
       }
-      const report = transientSendReporter();
+      const accounting = copilotSendAccounting(), report = accounting.report;
       let started = false;
       const run = () => fetchWithHeaderTimeout(
       request.url,
@@ -942,13 +820,14 @@ export async function preparePassthroughExchange(
         body: request.body,
       }, "connection-reset"),
       signal,
-      connectMs,
+      sendConnectMs(),
       true,
       providerFetch(route.provider, options.codexWsRuntimeIdentity, {
         httpOnly: true,
         providerName: route.providerName,
         modelId: route.modelId,
         dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
+        onPhysicalDispatch: accounting.onPhysicalDispatch ? () => { accounting.onPhysicalDispatch!(); started = true; } : undefined,
         beforeDispatch: headers => {
           if (signal.aborted) throw signal.reason;
           if (!transportState.selectionIsCurrent(transportState.requestBindings.get(request))) {
@@ -969,8 +848,10 @@ export async function preparePassthroughExchange(
           // Charged to the SAME request counter every other send goes through. The
           // replacement is bought here rather than by a nested retry helper, so there is
           // one charge for one send and no per-layer counter to reconcile.
-          if (report.beforeSend?.() === false) throw new SendBudgetExhaustedError(safeHostLabel(request.url));
-          started = true;
+          if (!accounting.onPhysicalDispatch) {
+            if (report.beforeSend?.() === false) throw new SendBudgetExhaustedError(errorDestinationLabel(request.url));
+            started = true;
+          }
         },
       }),
       route.provider.authMode === "forward",
@@ -1004,14 +885,14 @@ export async function preparePassthroughExchange(
       console.warn(
         `[responses] refused an oversized outbound body: bytes=${result.bytes} limit=${result.limit} `
         + `input_images=${result.imageCount} image_bytes=${result.imageBytes} `
-        + `model=${JSON.stringify(parsed.modelId)}`,
+        + `model=${JSON.stringify(clientFacingModelText(options.clientModelLabel))}`,
       );
       // A streaming client treats HTTP 413 as a retryable transport error and resends the same
       // oversized body — the reconnect loop #3177 exists to stop. Terminal overflow is the
       // honest shape, and it is what the upstream-413 path already returns.
       if (clientRequestedStream) {
         return streamingContextOverflowResponse(
-          parsed._responseModelId ?? parsed.modelId,
+          clientFacingModelText(options.clientModelLabel),
           translatorBudget,
         );
       }
@@ -1039,7 +920,7 @@ export async function preparePassthroughExchange(
         nativeHostState.lease = null;
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
         return unboundPoolSpendRefusalResponse(logCtx)
-          ?? formatErrorResponse(429, "request_send_budget_exhausted", err.message);
+          ?? markProxyError(formatErrorResponse(429, "request_send_budget_exhausted", err.message));
       }
       const refusal = unwrapUpstreamRetryEvidenceError(err);
       if (refusal instanceof CopilotAutoAdapterHandoff) {
@@ -1060,12 +941,12 @@ export async function preparePassthroughExchange(
         nativeHostState.lease = null;
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
         if (refusal instanceof OAuthLoginRequiredError) {
-          return formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(refusal));
+          return markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(refusal)), publicOAuthErrorPresentation(refusal));
         }
         if (refusal instanceof AnthropicAccountCooldownError) {
           return anthropicPoolCooldownResponse(refusal, { comboAttempt: options.comboAttempt, logCtx });
         }
-        return formatErrorResponse(403, "permission_error", publicOAuthAuthenticationErrorMessage(refusal));
+        return markProxyError(formatErrorResponse(403, "permission_error", publicOAuthAuthenticationErrorMessage(refusal)), publicOAuthErrorPresentation(refusal));
       }
       const localRefusal = spendLedgerStorageErrorResponse(err, logCtx) ?? mapCodexAuthContextErrorToResponse(refusal, {
         now: Date.now(), accountSelector: route.codexAccountNamespace,
@@ -1119,20 +1000,15 @@ export async function preparePassthroughExchange(
     // Stable per request: the Combo booking (`reserveDispatch`) already started and froze the spend
     // policy, so `spendEnforced` cannot change before dispatch even though no reporter starts it here.
     const receiptMode = !sendBudgetState.adapterSendBudget?.spendEnforced && Boolean(options.comboInitialSend);
+    const initialAccounting = copilotSendAccounting();
     // #6969: Pool sends hold empty lifecycle frames so a pre-output refusal reaches the ladder below.
     const preOutputRefusals = new PoolPreOutputRefusals();
     const preOutputRefusalHold = () => poolPreOutputRefusalHold(admissionState.authCtx, route.provider, connectMs, options.comboAttempt);
+    const onContinuationDispatch = createNativeContinuationDispatch(sendBudgetState, logCtx);
     try {
       // Transient-5xx pre-stream retry (devlog/_plan/260716_claudecode_hardening/010):
       // the ChatGPT backend emits transient 502/520s that an immediate retry absorbs.
       // Body is a replayable string; nothing has streamed to the client yet.
-      /**
-       * Milliseconds this leg spent in its own absorb deferrals, so the attestation and the
-       * slow-lane verdict measure the ORIGIN's header wait rather than our pacing. Without it a
-       * turn that absorbed twice looks like a backend that took 17s longer to answer.
-       */
-      let absorbedWaitMs = 0;
-      const sendStartedAt = Date.now();
       upstreamResponse = await fetchWithTransientRetry(
         recovery => {
           // The pool-wide recovery window measures recovery traffic against observed demand,
@@ -1146,7 +1022,7 @@ export async function preparePassthroughExchange(
             method: request.method,
             headers: request.headers,
             body: request.body,
-          }, recovery), upstream.signal, connectMs, upstreamRequestsStream,
+          }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
             providerFetch(route.provider, options.codexWsRuntimeIdentity, {
               httpOnly: canonicalBufferedJson,
               nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
@@ -1155,7 +1031,8 @@ export async function preparePassthroughExchange(
               dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
               providerName: route.providerName,
               modelId: route.modelId,
-              onPhysicalDispatch: receiptMode ? sendBudgetState.noteInitialDispatch : undefined,
+              onPhysicalDispatch: receiptMode ? sendBudgetState.noteInitialDispatch : initialAccounting.onPhysicalDispatch,
+              onContinuationDispatch,
               accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
               onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
               beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
@@ -1167,45 +1044,14 @@ export async function preparePassthroughExchange(
             // retry wrapper replaces — proves the host was reached (#914 review).
             .then(adoptObservedResponse).then(preOutputRefusals.observe);
         },
-        { abortSignal: upstream.signal, label: safeHostLabel(request.url),
+        { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
           attempts: sendBudgetState.initialSendAllowance(transientSendAttempts()),
           // Reporter path: direct requests and enforced spend. Receipt-mode sends are settled
           // by `onPhysicalDispatch`; a reporter as well would count them twice.
-          ...(receiptMode ? {} : { onSendsConsumed: transientSendReporter() }),
+          ...(receiptMode ? {} : { onSendsConsumed: initialAccounting.report }),
           claimAmbiguousResend: claimPreHeaderResend,
-          // The FIRST send of a native request needs the capacity ladder too. It was missing here
-          // while the four recovery legs already had it, and the consequence was exact: a native
-          // gpt-6-sol turn whose first send came back 503 "Our servers are currently overloaded"
-          // went straight to the client as a capacity error (measured 2026-09-24 13:27, three in a
-          // row, sendCount=1) while the same provider on the recovery legs retried. Scoped to the
-          // canonical forward row; the ladder's sends are additional to the budget and unlock only
-          // on 502/503/504.
-          retrySlowCapacity: isCanonicalOpenAiForwardProvider(route.provider),
-          retryCapacityDeferralsMs: capacityAbsorbDelays(route.providerName, route.provider), retryRateLimitDeferralsMs: rateLimitAbsorbDelays(route.provider), retrySsePreludeDecline: isCanonicalOpenAiForwardProvider(route.provider),
-          onCapacityWait: waitMs => { absorbedWaitMs += waitMs; },
-          // The OpenCode Go destination stalls-then-drops inference sends (ambiguous
-          // pre-header resets surfacing as refused 429s); its subscription traffic is
-          // inference-only, so a bounded reset replay here absorbs the blip instead of
-          // failing the turn. Recovery legs keep the fail-closed refusal; only this
-          // initial send is replay-eligible. Attempts stay budget-bounded via attempts.
-          replaySafe: isOpenCodeGoDestination(route.provider),
         },
       );
-      upstreamResponse = applyResponseGuards(upstreamResponse, {
-        clientSentCookie: req.headers.has("cookie"),
-        timing: { dispatchStartedAt, sendStartedAt: sendStartedAt + absorbedWaitMs },
-        lane: conversationKeyFromHeaders(req.headers),
-        // A conversation the backend keeps answering slowly is the shape the affinity re-roll
-        // exists for; without this trigger it only fires on a verdict the origin states.
-        onHeaders: ({ headersMs, lane }) => {
-          if (lane) noteThreadSlowHeaders(lane, headersMs);
-        },
-        provider: route.providerName,
-        model: route.modelId,
-        configuredTier: logCtx.configuredServiceTier,
-        comboAttempt: options.comboAttempt === true,
-        logCtx,
-      });
     } catch (err) {
       preOutputRefusals.recordOnLocalExit(err, options.abortSignal?.aborted === true || req.signal.aborted,
         config, admissionState.authCtx, route.provider, route.modelId);
@@ -1215,7 +1061,8 @@ export async function preparePassthroughExchange(
     }
 
     const opaqueBlobRecoveryGuard: OpaqueBlobRecoveryGuard = { attempted: false };
-    // At most one reasoning-effort downgrade per request.
+    // Direct requests get one reasoning-effort downgrade. Combo candidates may walk down the
+    // published ladder one refused rung at a time; the request send budget bounds those retries.
     const reasoningEffortDowngradeGuard: { attempted: boolean } = { attempted: false };
     /** Rebind the refreshed wire before transferring this request to the Chat pipeline. */
     function bindRefreshedAdapter(refreshedAdapter: typeof transportState.adapter) {
@@ -1226,13 +1073,10 @@ export async function preparePassthroughExchange(
         adapterName: refreshedAdapter.name,
         oauthCredentialSnapshot: transportState.replayOAuthCredentialSnapshot,
       });
-      logCtx.providerAdapter = refreshedAdapter.name;
-      sealRequestAttemptIdentity(
-        logCtx.activeAttempt,
-        logCtx.provider,
-        refreshedAdapter.name,
-        logCtx.accountLogLabel,
-      );
+      if (!transportState.deferPhysicalAttribution) {
+        logCtx.providerAdapter = refreshedAdapter.name;
+        sealRequestAttemptIdentity(logCtx.activeAttempt, logCtx.provider, refreshedAdapter.name, logCtx.accountLogLabel);
+      }
       recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, refreshedAdapter.name);
     }
     /** Transfer adapter ownership without retaining the native abort link or request cache. */
@@ -1252,6 +1096,7 @@ export async function preparePassthroughExchange(
     let rateLimitRetries = 0;
     const rebuildAndRefetch = async (
       recovery: AttemptRecoveryKind,
+      preserveFailureResponse?: Response,
     ): Promise<Response | { failed: Response | PassthroughAdapterHandoff }> => {
       const retryAdapter = resolveSelectionAdapter(
         resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy),
@@ -1273,6 +1118,7 @@ export async function preparePassthroughExchange(
         recordAdapterReasoning(logCtx, request);
         recordAdapterTier(logCtx, request);
       } catch (err) {
+        if (err instanceof CodexInstallationIdUnavailableError) return { failed: transportFailureResponse(err) };
         upstream.abort();
         if (options.abortSignal?.aborted) return { failed: clientCancelledResponse() };
         const msg = err instanceof Error ? err.message : String(err);
@@ -1283,13 +1129,10 @@ export async function preparePassthroughExchange(
         : undefined;
       if (passthroughEstimate !== undefined) logCtx.usageLogInputTokens = passthroughEstimate;
       refreshUndeclaredToolGuard(request);
-      logCtx.providerAdapter = retryAdapter.name;
-      sealRequestAttemptIdentity(
-        logCtx.activeAttempt,
-        logCtx.provider,
-        retryAdapter.name,
-        logCtx.accountLogLabel,
-      );
+      if (!transportState.deferPhysicalAttribution) {
+        logCtx.providerAdapter = retryAdapter.name;
+        sealRequestAttemptIdentity(logCtx.activeAttempt, logCtx.provider, retryAdapter.name, logCtx.accountLogLabel);
+      }
       recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, retryAdapter.name);
       const rebuiltBodyRefusal = refuseOversizedOutboundBody(request);
       if (rebuiltBodyRefusal) return { failed: rebuiltBodyRefusal };
@@ -1304,28 +1147,33 @@ export async function preparePassthroughExchange(
         { allowFinalRecoveryReserve: transientSendPolicy() === null },
       );
       if (recovery === "empty-completion") allowance.attempts = Math.min(1, allowance.attempts);
+      // An unfunded combo rung keeps the upstream refusal for combo failover instead of a budget 429.
+      if (preserveFailureResponse && allowance.attempts < 1) { request.releaseBodyObservation?.(); return { failed: preserveFailureResponse }; }
+      const recoveryAccounting = copilotSendAccounting(allowance.permit);
       try {
         return await fetchWithTransientRetry(
           innerRecovery => {
             // Gated on the return, not fire-and-forget: a consumed permit means this leg
             // already sent once, and letting the second call through would be a free send.
-            if (allowance.permit && !allowance.permit.use()) {
-              throw new SendBudgetExhaustedError(safeHostLabel(request.url));
+            if (!recoveryAccounting.onPhysicalDispatch && allowance.permit && !allowance.permit.use()) {
+              throw new SendBudgetExhaustedError(errorDestinationLabel(request.url));
             }
             transportState.noteRoutedAttemptSend(passthroughEstimate, innerRecovery ?? recovery);
             return fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
               method: request.method,
               headers: request.headers,
               body: request.body,
-            }, innerRecovery), upstream.signal, connectMs, upstreamRequestsStream,
+            }, innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 httpOnly: canonicalBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                   ? options.nativeControl : undefined,
                 dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
+                onPhysicalDispatch: recoveryAccounting.onPhysicalDispatch,
                 providerName: route.providerName,
                 modelId: route.modelId,
+                onContinuationDispatch,
                 accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
                 onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
                 beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
@@ -1334,14 +1182,9 @@ export async function preparePassthroughExchange(
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), attempts: allowance.attempts,
-            onSendsConsumed: transientSendReporter(allowance.permit),
-            claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend,
-            // Slow capacity verdicts (ChatGPT backend overload) still deserve one resend; see
-            // retrySlowCapacity in lib/upstream-retry.ts. Canonical OpenAI lane only.
-            retrySlowCapacity: isCanonicalOpenAiForwardProvider(route.provider),
-            retryCapacityDeferralsMs: capacityAbsorbDelays(route.providerName, route.provider), retryRateLimitDeferralsMs: rateLimitAbsorbDelays(route.provider),
-            retrySsePreludeDecline: isCanonicalOpenAiForwardProvider(route.provider) },
+          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: allowance.attempts,
+            onSendsConsumed: recoveryAccounting.report,
+            claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend },
         );
       } catch (err) {
         return { failed: transportFailureResponse(err) };
@@ -1358,6 +1201,7 @@ export async function preparePassthroughExchange(
       if (wasAccountAutoPaused(upstreamResponse) && route.provider.authMode !== "forward") {
         const recovered = await recoverAutoPausedAccount({ requestKey: transportState, reserve: reserveCredentialHop,
           remaining: transientSendCapFor(transientRetryPolicyFor(route.provider)?.attempts, sendBudgetState.targetSendsUsed),
+          mapRefreshError: createAutoPauseRefreshErrorMapper(upstreamResponse, upstream, cleanupUpstreamAbort, copilotRefusalResponse, () => (options.abortSignal ?? req.signal).aborted, clientCancelledResponse),
           refresh: () => transportState.recoverAutoPausedSelection(parsed), refetch: () => rebuildAndRefetch("oauth-account-429"), setPermit: permit => { sendBudgetState.pendingHopPermit = permit; } });
         if (!recovered) break;
         if ("failed" in recovered) return recovered.failed;
@@ -1449,6 +1293,7 @@ export async function preparePassthroughExchange(
             dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
             providerName: route.providerName,
             modelId: route.modelId,
+            onContinuationDispatch,
             accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
             onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
             beforeDispatch: headers => {
@@ -1475,20 +1320,15 @@ export async function preparePassthroughExchange(
                 body: request.body,
               }, recovery),
               upstream.signal,
-              connectMs,
+              sendConnectMs(),
               upstreamRequestsStream,
               oauthReplayExecutor,
               route.provider.authMode === "forward",
             ).then(adoptObservedResponse);
           },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url),
+          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
             attempts: remainingTransientSendBudget(transientSendAttempts()),
-            onSendsConsumed: transientSendReporter(), claimAmbiguousResend: claimPreHeaderResend,
-            // Slow capacity verdicts (ChatGPT backend overload) still deserve one resend; see
-            // retrySlowCapacity in lib/upstream-retry.ts. Canonical OpenAI lane only.
-            retrySlowCapacity: isCanonicalOpenAiForwardProvider(route.provider),
-            retryCapacityDeferralsMs: capacityAbsorbDelays(route.providerName, route.provider), retryRateLimitDeferralsMs: rateLimitAbsorbDelays(route.provider),
-            retrySsePreludeDecline: isCanonicalOpenAiForwardProvider(route.provider) },
+            onSendsConsumed: transientSendReporter(), claimAmbiguousResend: claimPreHeaderResend },
         );
       } catch (err) {
         return transportFailureResponse(err);
@@ -1523,19 +1363,14 @@ export async function preparePassthroughExchange(
         upstream.abort();
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
         if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
-        if (err instanceof OAuthTokenRefreshBusyError) return formatErrorResponse(503, "server_error", publicOAuthAuthenticationErrorMessage(err), { retryAfter: "1" });
-        return formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(err));
+        if (err instanceof OAuthTokenRefreshBusyError) return markProxyError(formatErrorResponse(503, "server_error", publicOAuthAuthenticationErrorMessage(err), { retryAfter: "1" }), publicOAuthErrorPresentation(err));
+        return markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(err)), publicOAuthErrorPresentation(err));
       }
       if (route.provider.googleMode === "cloud-code-assist" && !refreshed.projectId) {
         upstream.abort();
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
-        return formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(new Error("Cloud Code Assist project is required")));
+        return markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(new Error("Cloud Code Assist project is required"))));
       }
-      transportState.sentOAuthSnapshot = refreshed;
-      transportState.replayOAuthCredentialSnapshot = {
-        accountId: refreshed.accountId,
-        generation: refreshed.generation,
-      };
       if (route.providerName === "kiro") {
         parsed._kiroAuthContext = { ...(refreshed.kiro ?? {}) };
       }
@@ -1551,10 +1386,13 @@ export async function preparePassthroughExchange(
           ? resolveCopilotApiBaseUrl(refreshed.apiBaseUrl)
           : undefined,
       );
-      route.provider = refreshedProvider;
-      try { await resolveCopilotSelection(parsed); }
+      try { await resolveCopilotSelection(parsed, false, refreshedProvider); }
       catch (err) { return transportFailureResponse(err); }
       refreshedProvider = route.provider;
+      if (route.providerName !== "github-copilot") {
+        transportState.sentOAuthSnapshot = refreshed;
+        transportState.replayOAuthCredentialSnapshot = { accountId: refreshed.accountId, generation: refreshed.generation };
+      }
       const refreshedAdapter = resolveSelectionAdapter(
         resolveWireProtocolOverride(route.providerName, route.modelId, refreshedProvider, inboundWire, route.staticPolicy),
         config.cacheRetention,
@@ -1577,6 +1415,7 @@ export async function preparePassthroughExchange(
         recordAdapterReasoning(logCtx, request);
         recordAdapterTier(logCtx, request);
       } catch (err) {
+        if (err instanceof CodexInstallationIdUnavailableError) return transportFailureResponse(err);
         upstream.abort();
         if (options.abortSignal?.aborted) return clientCancelledResponse();
         const msg = err instanceof Error ? err.message : String(err);
@@ -1585,6 +1424,7 @@ export async function preparePassthroughExchange(
       refreshUndeclaredToolGuard(request);
       const refreshedBodyRefusal = refuseOversizedOutboundBody(request);
       if (refreshedBodyRefusal) return refreshedBodyRefusal;
+      const oauthReplayAccounting = copilotSendAccounting();
       try {
         upstreamResponse = await fetchWithTransientRetry(
           recovery => {
@@ -1593,15 +1433,17 @@ export async function preparePassthroughExchange(
               method: request.method,
               headers: request.headers,
               body: request.body,
-            }, recovery), upstream.signal, connectMs, upstreamRequestsStream,
+            }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 httpOnly: canonicalBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                   ? options.nativeControl : undefined,
                 dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
+                onPhysicalDispatch: oauthReplayAccounting.onPhysicalDispatch,
                 providerName: route.providerName,
                 modelId: route.modelId,
+                onContinuationDispatch,
                 accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
                 onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
                 beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
@@ -1610,13 +1452,8 @@ export async function preparePassthroughExchange(
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
-            onSendsConsumed: transientSendReporter(), claimAmbiguousResend: claimPreHeaderResend,
-            // Slow capacity verdicts (ChatGPT backend overload) still deserve one resend; see
-            // retrySlowCapacity in lib/upstream-retry.ts. Canonical OpenAI lane only.
-            retrySlowCapacity: isCanonicalOpenAiForwardProvider(route.provider),
-            retryCapacityDeferralsMs: capacityAbsorbDelays(route.providerName, route.provider), retryRateLimitDeferralsMs: rateLimitAbsorbDelays(route.provider),
-            retrySsePreludeDecline: isCanonicalOpenAiForwardProvider(route.provider) },
+          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
+            onSendsConsumed: oauthReplayAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
         );
       } catch (err) {
         return transportFailureResponse(err);
@@ -1735,6 +1572,7 @@ export async function preparePassthroughExchange(
         upstream.abort();
         return clientCancelledResponse();
       }
+      const failoverAccounting = copilotSendAccounting();
       try {
         upstreamResponse = await fetchWithTransientRetry(
           recovery => {
@@ -1745,15 +1583,17 @@ export async function preparePassthroughExchange(
               method: request.method,
               headers: request.headers,
               body: request.body,
-            }, recovery), upstream.signal, connectMs, upstreamRequestsStream,
+            }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 httpOnly: canonicalBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                   ? options.nativeControl : undefined,
                 dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
+                onPhysicalDispatch: failoverAccounting.onPhysicalDispatch,
                 providerName: route.providerName,
                 modelId: route.modelId,
+                onContinuationDispatch,
                 accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
                 onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
                 beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
@@ -1762,13 +1602,8 @@ export async function preparePassthroughExchange(
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
-            onSendsConsumed: transientSendReporter(), claimAmbiguousResend: claimPreHeaderResend,
-            // Slow capacity verdicts (ChatGPT backend overload) still deserve one resend; see
-            // retrySlowCapacity in lib/upstream-retry.ts. Canonical OpenAI lane only.
-            retrySlowCapacity: isCanonicalOpenAiForwardProvider(route.provider),
-            retryCapacityDeferralsMs: capacityAbsorbDelays(route.providerName, route.provider), retryRateLimitDeferralsMs: rateLimitAbsorbDelays(route.provider),
-            retrySsePreludeDecline: isCanonicalOpenAiForwardProvider(route.provider) },
+          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
+            onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
         );
       } catch (err) {
         return transportFailureResponse(err);
@@ -1783,10 +1618,6 @@ export async function preparePassthroughExchange(
         || captureAuthCtx.kind === "pool"
         || captureAuthCtx.kind === "main-pool",
     ): void => {
-      if (!isCanonicalOpenAiForwardProvider(route.provider)) return;
-      // Every canonical response is one free look at the fingerprint that reached the origin.
-      // Observation only; see codex/client-fingerprint-guard.ts for why this is never a rewrite.
-      observeClientFingerprint(req.headers, route.providerName);
       capturePassthroughAffinity(response, req.headers, captureRequest.headers, captureAuthCtx, route, parsed.modelId, credentialSubstituted);
     };
     recordDistributedResponseFailure(lastDistributedResponse ?? upstreamResponse, config, route.providerName, options.abortSignal);
@@ -1910,7 +1741,6 @@ export async function preparePassthroughExchange(
       }, rebuildAndRefetch);
       if (opaqueBlobRecovery.kind === "failed") return opaqueBlobRecovery.response;
       if (opaqueBlobRecovery.kind === "recovered") {
-        noteOpaqueBlobRejectedThread(logCtx.conversationId);
         upstreamResponse = opaqueBlobRecovery.response;
         continue passthroughRecovery;
       }
@@ -1922,10 +1752,7 @@ export async function preparePassthroughExchange(
       && (recoveryContentType.includes("text/event-stream") || (!recoveryContentType && upstreamRequestsStream))
       && !opaqueBlobRecoveryGuard.attempted
       && !configuredTransientSendBudgetExhausted()
-      // Any opaque item can be the one the destination refuses, not only a function output:
-      // measured 2026-10-08, the leasebot rejection named a reasoning item's encrypted_content.
-      && (outboundResponsesBodyCarriesOpaqueBlob(request.body)
-        || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, request.body)));
+      && (outboundResponsesBodyCarriesEncryptedFunctionOutput(request.body) || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, request.body)));
     if (streamedFunctionOutputCandidate) {
       const preflightLog: RequestLogContext = { model: logCtx.model, provider: logCtx.provider };
       const preflight = await preflightComboStreamResponse(upstreamResponse, preflightLog,
@@ -1933,8 +1760,7 @@ export async function preparePassthroughExchange(
           if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
           const type = (payload as { type?: unknown }).type;
           const decryptRejection = (type === "error" || type === "response.failed" || type === "response.incomplete")
-            && (isSelfIdentifiedOpaqueBlobRejection(JSON.stringify(payload))
-              || isUnverifiableEncryptedContentMessage(upstreamErrorMessageFromPayload(payload) ?? ""));
+            && isEncryptedFunctionOutputRejection(JSON.stringify(payload));
           // `detail` is a real WebSocket error shape but the generic preflight failure projector
           // intentionally understands only Responses error/message fields. Preserve only this
           // exact identity so the projected 502 can enter the existing single-shot recovery.
@@ -1959,7 +1785,6 @@ export async function preparePassthroughExchange(
           }, rebuildAndRefetch);
           if (streamedOpaqueRecovery.kind === "failed") return streamedOpaqueRecovery.response;
           if (streamedOpaqueRecovery.kind === "recovered") {
-            noteOpaqueBlobRejectedThread(logCtx.conversationId);
             resetStreamedOpaqueBlobLogContext(logCtx);
             upstreamResponse = streamedOpaqueRecovery.response;
             continue passthroughRecovery;
@@ -2004,34 +1829,24 @@ export async function preparePassthroughExchange(
         continue passthroughRecovery;
       }
     }
-    // Reasoning-effort downgrade: a rung the catalog still advertises can be refused upstream --
-    // the metadata records the model's ladder, not this account's entitlement (a Muse Code
-    // subscription gates max on muse-spark-1.3-contributor, for example). Learn the refusal so
-    // later turns clamp before dispatch, then replay once at the next lower published rung
-    // instead of failing the turn; requestedEffort/effectiveEffort keep both values in usage.
-    if (!reasoningEffortDowngradeGuard.attempted) {
-      const rejectionText = await reasoningEffortRejectionText(
-        upstreamResponse,
-        reasoningEffortDowngradeGuard.attempted,
-        upstream.signal,
-      );
-      const downgrade = rejectionText === undefined
-        ? undefined
-        : planReasoningEffortDowngrade({
-            provider: route.provider,
-            modelId: parsed.modelId,
-            requested: parsed.options.reasoning,
-            rejectionText,
-          });
-      if (downgrade && !configuredTransientSendBudgetExhausted()) {
-        reasoningEffortDowngradeGuard.attempted = true;
-        parsed.options.reasoning = downgrade.effort;
-        try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
-        const result = await rebuildAndRefetch("reasoning-effort-downgrade");
-        if ("failed" in result) return result.failed;
-        upstreamResponse = result;
-        continue passthroughRecovery;
-      }
+    // A rung the catalog advertises can still be refused upstream -- metadata describes the
+    // model's ladder, not this account's entitlement. Learn each refusal so later turns clamp
+    // before dispatch. Direct requests repair once; combo candidates may retry the next lower
+    // published rung until it works, the ladder ends, or the send budget is spent.
+    const downgrade = await refusedReasoningEffortDowngrade(upstreamResponse, upstream.signal, reasoningEffortDowngradeGuard,
+      options.comboAttempt, { provider: route.provider, modelId: parsed.modelId, requested: parsed.options.reasoning });
+    if (downgrade && !configuredTransientSendBudgetExhausted()) {
+      reasoningEffortDowngradeGuard.attempted = true;
+      parsed.options.reasoning = downgrade.effort;
+      parsed._rawBody = withRawBodyReasoningEffort(parsed._rawBody, downgrade.effort);
+      // A combo keeps the refusal, so an unfunded rung still reaches combo failover as the original 400.
+      const refusal = options.comboAttempt ? upstreamResponse : undefined;
+      if (!refusal) try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
+      const result = await rebuildAndRefetch("reasoning-effort-downgrade", refusal);
+      if ("failed" in result) return result.failed;
+      if (refusal) try { void refusal.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
+      upstreamResponse = result;
+      continue passthroughRecovery;
     }
 
     // The WebSocket row of the same table (#4191). A Codex socket that closed or failed under its
@@ -2047,7 +1862,7 @@ export async function preparePassthroughExchange(
       // Asked before the gate, which claims last: a replacement the budget cannot fund must not
       // spend the request's one grant.
       && remainingTransientSendBudget(transientSendAttempts()) > 0
-      && authorizeResendForRecovery(socketDeathStage, "connection-reset", ambiguousResend()).allowed
+      && authorizeAmbiguousResend(socketDeathStage)
     ) {
       try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
       console.warn(`[upstream-retry] codex websocket died before any Responses event (${safeHostLabel(request.url)}); `
@@ -2102,13 +1917,13 @@ export async function preparePassthroughExchange(
           error,
           {
             abortSignal: upstream.signal,
-            label: safeHostLabel(request.url),
+            label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
             attempts: remainingTransientSendBudget(transientSendAttempts()),
             // The whole decision, including the stage the preflight observed and the grant the
             // pre-header helper shares. A committed stage refuses here without touching the
             // allowance, which is what keeps a turn that already emitted output from draining
             // the replacement a later ambiguous reset would have been entitled to.
-            authorize: () => authorizeResendForRecovery(stage, "connection-reset", ambiguousResend()).allowed,
+            authorize: () => authorizeAmbiguousResend(stage),
             acceptResponse: candidate => {
               const type = candidate.headers.get("content-type")?.toLowerCase() ?? "";
               return type.includes("text/event-stream") || (!type && upstreamRequestsStream);
@@ -2125,10 +1940,8 @@ export async function preparePassthroughExchange(
     upstreamResponse, request, config, upstream.signal, logCtx, rebuildAndRefetch,
   );
   // Where this relay dials upstream. Local infrastructure (loopback / private / `.local` / `.lan`)
-  // is operator-trusted and its silent phases are normal, so an unset stall budget resolves to
-  // disabled for it. Provider rotation above keeps the same endpoint origin, so the routed
-  // provider's baseUrl is the stable classification source.
-  const localUpstream = isLocalUpstream(route.provider.baseUrl);
+  // is operator-trusted and its silent phases are normal. Use the refreshed serving URL.
+  const localUpstream = isLocalUpstream(request.url);
 
   return {
     kind: undefined,
@@ -2168,7 +1981,7 @@ export async function preparePassthroughExchange(
     noteInspectedPayload,
     rememberPassthroughResponseChecked,
     upstream,
-    connectMs,
+    connectMs: resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream }),
     localUpstream,
     upstreamResponse,
     terminalOutcomeRecorded: preOutputRefusals.outcomeRecorded,

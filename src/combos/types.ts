@@ -7,7 +7,7 @@ import {
 } from "./jev-session-pin-config";
 import { isCodexReasoningEffort, isDeclaredReasoningEffort } from "../reasoning-effort";
 import { SUPPORTED_NATIVE_OPENAI_SLUGS } from "../codex/catalog/native-models";
-import type { OcxComboConfig, OcxComboCooldownWaitPolicy, OcxComboDefaultEffort, OcxComboDefaultEffortMode, OcxComboReasoningEffortMode, OcxComboStrategy, OcxComboTarget, OcxProviderConfig } from "../types";
+import type { OcxComboConfig, OcxComboCooldownWaitPolicy, OcxComboDefaultEffort, OcxComboDefaultEffortMode, OcxComboJevEffortMode, OcxComboReasoningEffortMode, OcxComboStrategy, OcxComboTarget, OcxProviderConfig } from "../types";
 import { COMBO_NAMESPACE, isValidComboId, resolveComboId, targetKey } from "./identifiers";
 import {
   CANONICAL_JEV_DECISION_PROVIDER,
@@ -17,6 +17,7 @@ import {
 } from "./jev-decision-contract";
 
 export const COMBO_DEFAULT_WAIT_FOR_COOLDOWN_MS = 0;
+export const COMBO_DEFAULT_COOLDOWN_REPROBE_INTERVAL_MS = 300_000;
 export const JEV_MAX_CANDIDATE_FIELD_CHARS = 512;
 export {
   JEV_DECISION_TIMEOUT_DEFAULT_MS,
@@ -35,15 +36,22 @@ const COMBO_ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:\/[A-Za-z0-9][A-
 /** Bare aliases in this family require the explicit `nativeAlias` opt-in below. */
 const NATIVE_OPENAI_FAMILY_PATTERN = /^(?:gpt-|o1-|o3-|o4-|codex-)/;
 
-/**
- * A combo target after normalization: identity plus the weight the picker needs. Kept as an
- * explicit shape so optional per-target tuning fields stay optional after normalization.
- */
-export type NormalizedComboTarget = OcxComboTarget & { weight: number };
-
 export interface ComboValidationIssue {
   path: Array<string | number>;
   message: string;
+}
+
+export interface NormalizedComboTarget {
+  provider: string;
+  model: string;
+  weight: number;
+  /** Emergency-only target, deferred under `cooldownWaitPolicy` (#5691). */
+  lastResort: boolean;
+  /** Pay-per-use target; requires key consent or loopback-only operator consent. */
+  metered: boolean;
+  reasoningEfforts?: OcxComboDefaultEffort[];
+  /** Optional JEV decision description. */
+  modelProfile?: string;
 }
 
 export interface NormalizedComboConfig {
@@ -52,12 +60,8 @@ export interface NormalizedComboConfig {
   strategy: OcxComboStrategy;
   stickyLimit: number;
   cooldownMs?: number;
-  firstByteTimeoutMs?: number;
-  ladderBudgetMs?: number;
-  breakerFailureThreshold?: number;
-  breakerSuccessThreshold?: number;
-  breakerOpenMs?: number;
   waitForCooldownMs: number;
+  cooldownReprobe?: { enabled: true; intervalMs: number };
   /** `before-last-resort` defers lastResort targets while a normal one can be waited out (#5691). */
   cooldownWaitPolicy: OcxComboCooldownWaitPolicy | null;
   defaultEffort: OcxComboDefaultEffort | null;
@@ -65,6 +69,15 @@ export interface NormalizedComboConfig {
   defaultEffortMode: OcxComboDefaultEffortMode;
   /** Picker-ladder derivation policy; `strict` preserves the legacy intersection rule. */
   reasoningEffortMode: OcxComboReasoningEffortMode;
+  /**
+   * Who owns the wire effort on a JEV combo.
+   *
+   * `decide` (default) applies the decision's effort and lets it override the caller.
+   * `client` keeps the decision's target choice but leaves effort to the caller and the
+   * target ladder, so a provider that must hold one tier to keep its prompt cache warm
+   * (for example one whose effort swaps the upstream model id) is never re-tiered.
+   */
+  jevEffortMode: OcxComboJevEffortMode;
   /** Disable image input; `auto` preserves the intersection derived from all targets. */
   imageInput: "auto" | "disabled";
   /** Trimmed public alias, or null when the combo keeps the default `combo/<id>` slug. */
@@ -214,44 +227,29 @@ export function comboConfigIssues(
       || body.cooldownMs > 600_000)) {
     issues.push({ path: ["cooldownMs"], message: "cooldownMs must be an integer from 1 to 600000" });
   }
-  if (body.firstByteTimeoutMs !== undefined
-    && (typeof body.firstByteTimeoutMs !== "number" || !Number.isInteger(body.firstByteTimeoutMs)
-      || body.firstByteTimeoutMs < 1_000
-      || body.firstByteTimeoutMs > 600_000)) {
-    issues.push({
-      path: ["firstByteTimeoutMs"],
-      message: "firstByteTimeoutMs must be an integer from 1000 to 600000",
-    });
-  }
-  if (body.ladderBudgetMs !== undefined
-    && (typeof body.ladderBudgetMs !== "number" || !Number.isInteger(body.ladderBudgetMs)
-      || body.ladderBudgetMs < 1_000
-      || body.ladderBudgetMs > 600_000)) {
-    issues.push({ path: ["ladderBudgetMs"], message: "ladderBudgetMs must be an integer from 1000 to 600000" });
-  }
-  if (body.breakerFailureThreshold !== undefined
-    && (typeof body.breakerFailureThreshold !== "number" || !Number.isInteger(body.breakerFailureThreshold)
-      || body.breakerFailureThreshold < 1
-      || body.breakerFailureThreshold > 20)) {
-    issues.push({ path: ["breakerFailureThreshold"], message: "breakerFailureThreshold must be an integer from 1 to 20" });
-  }
-  if (body.breakerSuccessThreshold !== undefined
-    && (typeof body.breakerSuccessThreshold !== "number" || !Number.isInteger(body.breakerSuccessThreshold)
-      || body.breakerSuccessThreshold < 1
-      || body.breakerSuccessThreshold > 10)) {
-    issues.push({ path: ["breakerSuccessThreshold"], message: "breakerSuccessThreshold must be an integer from 1 to 10" });
-  }
-  if (body.breakerOpenMs !== undefined
-    && (typeof body.breakerOpenMs !== "number" || !Number.isInteger(body.breakerOpenMs)
-      || body.breakerOpenMs < 1_000
-      || body.breakerOpenMs > 86_400_000)) {
-    issues.push({ path: ["breakerOpenMs"], message: "breakerOpenMs must be an integer from 1000 to 86400000" });
-  }
   if (body.waitForCooldownMs !== undefined
     && (typeof body.waitForCooldownMs !== "number" || !Number.isInteger(body.waitForCooldownMs)
       || body.waitForCooldownMs < 0
       || body.waitForCooldownMs > 600_000)) {
     issues.push({ path: ["waitForCooldownMs"], message: "waitForCooldownMs must be an integer from 0 to 600000" });
+  }
+  if (body.cooldownReprobe !== undefined) {
+    const value = body.cooldownReprobe;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      issues.push({ path: ["cooldownReprobe"], message: "cooldownReprobe must be an object" });
+    } else {
+      const reprobe = value as Record<string, unknown>;
+      if (typeof reprobe.enabled !== "boolean") {
+        issues.push({ path: ["cooldownReprobe", "enabled"], message: "cooldownReprobe.enabled must be a boolean" });
+      }
+      if (reprobe.intervalMs !== undefined && (typeof reprobe.intervalMs !== "number"
+        || !Number.isSafeInteger(reprobe.intervalMs) || reprobe.intervalMs < 1000 || reprobe.intervalMs > 86_400_000)) {
+        issues.push({ path: ["cooldownReprobe", "intervalMs"], message: "cooldownReprobe.intervalMs must be an integer from 1000 to 86400000" });
+      }
+      if (Object.keys(reprobe).some(key => key !== "enabled" && key !== "intervalMs")) {
+        issues.push({ path: ["cooldownReprobe"], message: "cooldownReprobe supports only enabled and intervalMs" });
+      }
+    }
   }
   if (body.cooldownWaitPolicy !== undefined && body.cooldownWaitPolicy !== null
     && body.cooldownWaitPolicy !== "before-last-resort") {
@@ -282,6 +280,16 @@ export function comboConfigIssues(
       path: ["defaultEffort"],
       message: "defaultEffort is required when defaultEffortMode is force",
     });
+  }
+  if (body.jevEffortMode !== undefined
+    && body.jevEffortMode !== "decide"
+    && body.jevEffortMode !== "client") {
+    issues.push({
+      path: ["jevEffortMode"],
+      message: 'jevEffortMode must be "decide" or "client"',
+    });
+  } else if (body.jevEffortMode === "client" && body.strategy !== "jev") {
+    issues.push({ path: ["jevEffortMode"], message: 'jevEffortMode "client" is only valid with strategy "jev"' });
   }
   if (body.imageInput !== undefined && body.imageInput !== "auto" && body.imageInput !== "disabled") {
     issues.push({ path: ["imageInput"], message: 'imageInput must be "auto" or "disabled"' });
@@ -521,15 +529,6 @@ export function comboConfigIssues(
         message: `targets[${i}].modelProfile must be a non-empty string of at most ${JEV_MAX_CANDIDATE_FIELD_CHARS} characters; only tab, line feed and carriage return are allowed among control characters`,
       });
     }
-    if (target.firstByteTimeoutMs !== undefined
-      && (typeof target.firstByteTimeoutMs !== "number" || !Number.isInteger(target.firstByteTimeoutMs)
-        || target.firstByteTimeoutMs < 1_000
-        || target.firstByteTimeoutMs > 600_000)) {
-      issues.push({
-        path: ["targets", i, "firstByteTimeoutMs"],
-        message: `targets[${i}].firstByteTimeoutMs must be an integer from 1000 to 600000`,
-      });
-    }
 
     if (provider && model) {
       const key = targetKey({ provider, model });
@@ -575,16 +574,16 @@ export function normalizeComboConfig(raw: OcxComboConfig): NormalizedComboConfig
     ...(raw.allowMeteredTargets === true ? { allowMeteredTargets: true } : {}),
     stickyLimit: raw.stickyLimit ?? 1,
     cooldownMs: raw.cooldownMs,
-    firstByteTimeoutMs: raw.firstByteTimeoutMs,
-    ladderBudgetMs: raw.ladderBudgetMs,
-    breakerFailureThreshold: raw.breakerFailureThreshold,
-    breakerSuccessThreshold: raw.breakerSuccessThreshold,
-    breakerOpenMs: raw.breakerOpenMs,
+    ...(raw.cooldownReprobe?.enabled === true ? { cooldownReprobe: {
+      enabled: true as const,
+      intervalMs: raw.cooldownReprobe.intervalMs ?? COMBO_DEFAULT_COOLDOWN_REPROBE_INTERVAL_MS,
+    } } : {}),
     waitForCooldownMs: raw.waitForCooldownMs ?? COMBO_DEFAULT_WAIT_FOR_COOLDOWN_MS,
     cooldownWaitPolicy: raw.cooldownWaitPolicy === "before-last-resort" ? "before-last-resort" : null,
     defaultEffort,
     defaultEffortMode: raw.defaultEffortMode === "force" && defaultEffort !== null ? "force" : "fallback",
     reasoningEffortMode: raw.reasoningEffortMode === "adaptive" ? "adaptive" : "strict",
+    jevEffortMode: raw.jevEffortMode === "client" ? "client" : "decide",
     imageInput: raw.imageInput === "disabled" ? "disabled" : "auto",
     alias: alias || null,
     nativeAlias: raw.nativeAlias === true,
@@ -608,9 +607,6 @@ export function normalizeComboConfig(raw: OcxComboConfig): NormalizedComboConfig
         ? { modelProfile: target.modelProfile.trim() }
         : {}),
       lastResort: target.lastResort === true,
-      ...(target.firstByteTimeoutMs !== undefined
-        ? { firstByteTimeoutMs: target.firstByteTimeoutMs }
-        : {}),
       metered: target.metered === true,
     })),
   };

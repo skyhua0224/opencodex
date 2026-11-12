@@ -23,6 +23,9 @@ export interface AccountRow {
   provider: string;
   type: AccountType;
   id: string;
+  slotId?: string;
+  slotKind?: "native-main" | "pool";
+  upstreamAccountKey?: string;
   label?: string;
   email?: string;
   /**
@@ -306,15 +309,21 @@ export interface CodexQuotaDto {
 
 export interface ProviderQuotaWindowDto {
   label: string;
+  displayLabel?: string;
   percent: number;
   resetAt?: number;
   modelId?: string;
+  /** Share of the weekly limit a model family may use, when upstream reports it. */
+  weeklyAllowancePercent?: number;
 }
 
 export interface ProviderQuotaDto extends CodexQuotaDto {
   fiveHourPercent?: number;
   fiveHourResetAt?: number;
   customWindows?: ProviderQuotaWindowDto[];
+  /** Readings upstream reports as not in effect; shown, never routed on. */
+  displayWindows?: ProviderQuotaWindowDto[];
+  unknownBudgetWindows?: { label: string; resetAt?: number }[];
   updatedAt?: number;
 }
 
@@ -331,6 +340,9 @@ export interface ProviderQuotaReportDto {
 
 interface CodexAccountDto {
   id: string;
+  slotId?: string;
+  slotKind?: "native-main" | "pool";
+  upstreamAccountKey?: string;
   alias?: string;
   email?: string;
   plan?: string;
@@ -403,6 +415,11 @@ export async function fetchCodexRows(
     provider: "openai",
     type: "codex" as const,
     id: a.id,
+    slotId: a.id,
+    slotKind: a.id === "__main__" ? "native-main" as const : "pool" as const,
+    ...(a.slotId === a.id && typeof a.upstreamAccountKey === "string"
+      && /^uai1_[0-9a-f]{64}$/.test(a.upstreamAccountKey)
+      ? { upstreamAccountKey: a.upstreamAccountKey } : {}),
     label: a.alias ?? a.plan ?? a.email,
     email: a.email,
     plan: a.plan,

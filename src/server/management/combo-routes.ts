@@ -93,13 +93,15 @@ function sparseComboConfig<T extends {
   imageInput?: "auto" | "disabled";
   reasoningEffortMode?: "strict" | "adaptive";
   defaultEffortMode?: "fallback" | "force";
-}>(combo: T): Omit<T, "cooldownMs" | "waitForCooldownMs" | "cooldownWaitPolicy" | "imageInput" | "reasoningEffortMode" | "defaultEffortMode"> & {
+  jevEffortMode?: "decide" | "client";
+}>(combo: T): Omit<T, "cooldownMs" | "waitForCooldownMs" | "cooldownWaitPolicy" | "imageInput" | "reasoningEffortMode" | "defaultEffortMode" | "jevEffortMode"> & {
   cooldownMs?: number;
   waitForCooldownMs?: number;
   cooldownWaitPolicy?: OcxComboCooldownWaitPolicy;
   imageInput?: "disabled";
   reasoningEffortMode?: "adaptive";
   defaultEffortMode?: "force";
+  jevEffortMode?: "client";
 } {
   const {
     cooldownMs,
@@ -108,6 +110,7 @@ function sparseComboConfig<T extends {
     imageInput,
     reasoningEffortMode,
     defaultEffortMode,
+    jevEffortMode,
     ...rest
   } = combo;
   return {
@@ -122,6 +125,7 @@ function sparseComboConfig<T extends {
     ...(imageInput === "disabled" ? { imageInput: "disabled" as const } : {}),
     ...(reasoningEffortMode === "adaptive" ? { reasoningEffortMode: "adaptive" as const } : {}),
     ...(defaultEffortMode === "force" ? { defaultEffortMode: "force" as const } : {}),
+    ...(jevEffortMode === "client" ? { jevEffortMode: "client" as const } : {}),
   };
 }
 
@@ -222,26 +226,12 @@ export async function handleComboRoutes(ctx: ManagementContext): Promise<Respons
     const requestedCombo: Record<string, unknown> = body.combo;
     const effectiveCombo = {
       ...requestedCombo,
-      // Per-target tuning is not part of the editor's form shape, so a save that carries the same
-      // provider/model pair must INHERIT the rung's configured deadline instead of silently
-      // resetting it. Without this, editing a combo in the dashboard wipes the slow-rung tuning and
-      // the ladder goes back to paying full patience on every cheap, congested row.
-      ...(Array.isArray(requestedCombo.targets) && Array.isArray(previous?.targets)
-        ? {
-          targets: (requestedCombo.targets as unknown[]).map(entry => {
-            if (!isPlainRecord(entry)) return entry;
-            if (entry.firstByteTimeoutMs !== undefined) return entry;
-            const match = (previous!.targets as unknown[]).find(candidate =>
-              isPlainRecord(candidate)
-              && candidate.provider === entry.provider
-              && candidate.model === entry.model);
-            return isPlainRecord(match) && match.firstByteTimeoutMs !== undefined
-              ? { ...entry, firstByteTimeoutMs: match.firstByteTimeoutMs }
-              : entry;
-          }),
-        }
+      // Clients that do not expose this opt-in must preserve it on unrelated edits.
+      ...(!Object.hasOwn(requestedCombo, "cooldownReprobe") && previous?.cooldownReprobe !== undefined
+        ? { cooldownReprobe: previous.cooldownReprobe }
         : {}),
       ...(!Object.hasOwn(requestedCombo, "decisionQuotaSignals") && requestedCombo.strategy === "jev" && previous?.decisionQuotaSignals !== undefined ? { decisionQuotaSignals: previous.decisionQuotaSignals } : {}),
+      ...(!Object.hasOwn(requestedCombo, "jevEffortMode") && requestedCombo.strategy === "jev" && previous?.jevEffortMode !== undefined ? { jevEffortMode: previous.jevEffortMode } : {}),
       ...(!Object.hasOwn(requestedCombo, "decisionQuotaTiers") && requestedCombo.strategy === "jev" && previous?.decisionQuotaTiers !== undefined ? { decisionQuotaTiers: previous.decisionQuotaTiers } : {}),
       // The dashboard does not edit the session pin (#7525): an omitted field keeps it on a JEV save.
       ...(!Object.hasOwn(requestedCombo, "sessionPin") && requestedCombo.strategy === "jev" && previous?.sessionPin != null ? { sessionPin: previous.sessionPin } : {}),
@@ -301,8 +291,8 @@ export async function handleComboRoutes(ctx: ManagementContext): Promise<Respons
             }),
           }
         : {}),
-      // The dashboard does not expose these advanced CLI/API policies. Preserve them when a
-      // GUI round-trip omits the fields instead of silently resetting ladder or breaker behavior.
+      // The dashboard does not expose this advanced CLI/API policy. Preserve it when
+      // a GUI round-trip omits the field instead of silently downgrading to fallback.
       ...(!Object.hasOwn(requestedCombo, "defaultEffortMode") && previous?.defaultEffortMode !== undefined
         ? { defaultEffortMode: previous.defaultEffortMode }
         : {}),
@@ -325,21 +315,6 @@ export async function handleComboRoutes(ctx: ManagementContext): Promise<Respons
         && previous?.decisionTimeoutMs !== undefined
         && requestedCombo.strategy === "jev"
         ? { decisionTimeoutMs: previous.decisionTimeoutMs }
-        : {}),
-      ...(!Object.hasOwn(requestedCombo, "firstByteTimeoutMs") && previous?.firstByteTimeoutMs !== undefined
-        ? { firstByteTimeoutMs: previous.firstByteTimeoutMs }
-        : {}),
-      ...(!Object.hasOwn(requestedCombo, "ladderBudgetMs") && previous?.ladderBudgetMs !== undefined
-        ? { ladderBudgetMs: previous.ladderBudgetMs }
-        : {}),
-      ...(!Object.hasOwn(requestedCombo, "breakerFailureThreshold") && previous?.breakerFailureThreshold !== undefined
-        ? { breakerFailureThreshold: previous.breakerFailureThreshold }
-        : {}),
-      ...(!Object.hasOwn(requestedCombo, "breakerSuccessThreshold") && previous?.breakerSuccessThreshold !== undefined
-        ? { breakerSuccessThreshold: previous.breakerSuccessThreshold }
-        : {}),
-      ...(!Object.hasOwn(requestedCombo, "breakerOpenMs") && previous?.breakerOpenMs !== undefined
-        ? { breakerOpenMs: previous.breakerOpenMs }
         : {}),
     };
     const nextCombos = { ...(config.combos ?? {}) };

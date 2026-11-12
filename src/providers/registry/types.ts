@@ -260,6 +260,12 @@ export interface ProviderRegistryEntry {
   supportsServiceTier?: boolean;
   /** Registry default for OpenAI extended hosted web_search field support. */
   supportsOpenAiWebSearchToolFields?: boolean;
+  /**
+   * Registry-only smallest image edge, in pixels, that the upstream accepts on the
+   * `openai-chat` wire. Inline images below it are upscaled before sending, because the
+   * upstream rejects the whole request otherwise (Venice: "images must be at least 64x64").
+   */
+  minImageEdge?: number;
   /** Registry default for native Responses custom-tool support. */
   supportsResponsesCustomTools?: boolean;
   /** Registry default for exact model service-tier capability; explicit config keys win. */
@@ -318,6 +324,15 @@ export interface ProviderRegistryEntry {
    */
   modelDisplayNames?: Record<string, string>;
   modelInputModalities?: Record<string, string[]>;
+  /**
+   * Provider-wide input modalities for every model `modelInputModalities` does not enumerate,
+   * including ids that arrive from live discovery. Declare it where the limit belongs to the
+   * provider's API rather than to one model; a per-model entry still wins over it. Registry-only
+   * and runtime-only: never seeded or enriched into saved config, and applied only while a provider
+   * points at this entry's destination (routed provider, vision eligibility).
+   */
+  inputModalities?: string[];
+  modelCapabilities?: OcxProviderConfig["modelCapabilities"];
   defaultMaxOutputTokens?: number;
   modelMaxOutputTokens?: Record<string, number>;
   reasoningEfforts?: string[];
@@ -364,6 +379,8 @@ export interface ProviderRegistryEntry {
    * `system` instead. Seeds `foldDeveloperRoleToSystem` on the provider config; a user value wins.
    */
   foldDeveloperRoleToSystem?: boolean;
+  /** Seed the text-only single-leading-system Chat compatibility policy. A user value wins. */
+  singleLeadingSystemMessage?: boolean;
   autoToolChoiceOnlyModels?: string[];
   preserveReasoningContentModels?: string[];
   requiresReasoningPlaceholderModels?: string[];
@@ -396,10 +413,10 @@ export type ProviderConfigSeed = Pick<
   "anthropicOAuthInstance" |
   "adapter" | "baseUrl" | "apiKeyTransport" | "responsesPath" | "chatCompletionsPath" | "authMode" | "keyOptional" | "freeTier" | "modelSuffixBracketStrip" | "defaultModel" | "models"
   | "liveModels" | "contextWindow" | "modelContextWindows" | "modelInputModalities"
-  | "modelDisplayNames"
+  | "modelDisplayNames" | "modelCapabilities"
   | "modelMaxInputTokens" | "defaultMaxOutputTokens" | "modelMaxOutputTokens"
   | "reasoningEfforts" | "modelReasoningEfforts" | "modelDefaultReasoningEfforts" | "reasoningEffortMap" | "modelReasoningEffortMap" | "reasoningWireFormat"
   | "noVisionModels" | "noReasoningModels" | "noTemperatureModels" | "noTopPModels" | "noStopModels" | "noPenaltyModels"
-  | "autoToolChoiceOnlyModels" | "preserveReasoningContentModels" | "requiresReasoningPlaceholderModels" | "reasoningSplitModels" | "inlineThinkTagModels" | "reasoningDetailsModels" | "thinkingToggleModels" | "thinkingBudgetModels" | "escapeBuiltinToolNames" | "openaiChatEofTolerance" | "foldDeveloperRoleToSystem" | "showThinkingSummary"
+  | "autoToolChoiceOnlyModels" | "preserveReasoningContentModels" | "requiresReasoningPlaceholderModels" | "reasoningSplitModels" | "inlineThinkTagModels" | "reasoningDetailsModels" | "thinkingToggleModels" | "thinkingBudgetModels" | "escapeBuiltinToolNames" | "openaiChatEofTolerance" | "foldDeveloperRoleToSystem" | "singleLeadingSystemMessage" | "showThinkingSummary"
   | "googleMode" | "project" | "location" | "headers"
 >;

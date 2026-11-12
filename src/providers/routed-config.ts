@@ -10,10 +10,11 @@ import type { OcxProviderConfig } from "../types";
 import { providerUsesKeyAuthOverride, resolveProviderApiKey } from "./key-store";
 import { GCP_CREDENTIAL_MARKER_PREFIX } from "../lib/gcp-adc";
 import { captureProviderApiKeySelection } from "./api-key-selection-capture";
+import { captureVertexEnvironmentKey } from "./vertex-environment-authority";
 import { assertProviderDestinationAllowed } from "../lib/destination-policy";
 import { redactSecretString, redactUrlForLog } from "../lib/redact";
 import { PROVIDER_REGISTRY, registryEntryForProviderDestination } from "./registry";
-import { applyDirectReasoningEffortContracts, hasLegacyClinePassReasoningEfforts } from "./derive";
+import { applyDirectReasoningEffortContracts, hasLegacyClinePassReasoningEfforts, registryInputModalitiesForDestination } from "./derive";
 import { cloneFastWire } from "./fastwire";
 import { fastSwitchOff } from "./fast-opt-in";
 import {
@@ -110,9 +111,35 @@ function usableResolvedApiKey(apiKey: string | undefined): string | undefined {
   return typeof resolved === "string" && resolved.trim().length > 0 ? resolved : undefined;
 }
 
+/** Bind the environment values used by Vertex to the routed request for send-time checks. */
+function snapshotVertexEnvironment(provider: OcxProviderConfig): OcxProviderConfig {
+  if (provider.adapter !== "google" || provider.googleMode !== "vertex") return provider;
+  const reference = provider._apiKeyAttempt?.reference;
+  if (reference && (reference.startsWith("keychain:") || reference.startsWith("$"))
+    && (!provider.apiKey?.trim() || provider.apiKey === "N/A" || provider.apiKey.startsWith("<") || reference === "keychain:")) {
+    throw new Error("Vertex API key reference could not be resolved");
+  }
+  const marker = provider.apiKey?.startsWith(GCP_CREDENTIAL_MARKER_PREFIX) === true;
+  const configuredKey = provider.apiKey && !provider.apiKey.startsWith("<") && provider.apiKey !== "N/A" ? provider.apiKey : undefined;
+  captureVertexEnvironmentKey(provider._apiKeyAttempt, provider);
+  if (!marker && (configuredKey || process.env.GOOGLE_CLOUD_API_KEY)) return provider;
+  return {
+    ...provider,
+    project: provider.project?.trim() ? provider.project : process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT,
+    location: provider.location || process.env.GOOGLE_CLOUD_LOCATION,
+  };
+}
+
 export function routedProviderConfig(providerName: string, provider: OcxProviderConfig): OcxProviderConfig {
   provider = { ...provider, _apiKeyAttempt: provider._apiKeyAttempt ?? captureProviderApiKeySelection(provider) };
   const registryEntry = PROVIDER_REGISTRY.find(entry => entry.id === providerName);
+  if (provider.authMode === "forward" && (
+    (provider.adapter === "google" && provider.googleMode === "vertex")
+    || (registryEntry?.adapter === "google" && (provider.googleMode ?? registryEntry.googleMode) === "vertex"
+      && providerMatchesRegistryTransportWithStaticGuards(providerName, provider))
+  )) {
+    throw new Error("Vertex does not support forward authentication");
+  }
   if (!registryEntry || !providerMatchesRegistryTransportWithStaticGuards(providerName, provider)) {
     assertProviderDestinationAllowed(providerName, provider);
     // A row whose adapter no longer matches its registry entry still reaches the Responses
@@ -122,8 +149,11 @@ export function routedProviderConfig(providerName: string, provider: OcxProvider
     // the reasoning item the upstream answers 400 to. Destination matching refuses templated and
     // overridable base URLs, so this cannot follow a retargeted row, and an explicit value wins.
     const destination = registryEntryForProviderDestination(provider);
-    return {
+    const inputModalities = provider.inputModalities === undefined
+      ? registryInputModalitiesForDestination(providerName, provider) : undefined;
+    return snapshotVertexEnvironment({
       ...provider,
+      ...(inputModalities ? { inputModalities } : {}),
       apiKey: usableResolvedApiKey(provider.apiKey),
       ...(destination?.modelDefaultReasoningEfforts ? {
         modelDefaultReasoningEfforts: mapFill(destination.modelDefaultReasoningEfforts, provider.modelDefaultReasoningEfforts)[0],
@@ -137,7 +167,7 @@ export function routedProviderConfig(providerName: string, provider: OcxProvider
       ...(provider.dropResponsesReasoningItems === undefined && destination?.dropResponsesReasoningItems !== undefined
         ? { dropResponsesReasoningItems: destination.dropResponsesReasoningItems }
         : {}),
-    };
+    });
   }
   const resolvedApiKey = usableResolvedApiKey(provider.apiKey);
   const staticModelCatalog = !providerSupportsLiveModelDiscovery(providerName, provider);
@@ -298,6 +328,11 @@ export function routedProviderConfig(providerName: string, provider: OcxProvider
     ...(provider.project === undefined && registryEntry.project !== undefined ? { project: registryEntry.project } : {}),
     ...(provider.location === undefined && registryEntry.location !== undefined ? { location: registryEntry.location } : {}),
     ...(provider.contextWindow === undefined && registryEntry.contextWindow !== undefined ? { contextWindow: registryEntry.contextWindow } : {}),
+    // The request path never calls enrichProviderFromRegistry(), so a row saved before the
+    // registry declared a provider-wide modality must inherit it here to reach the vision gate.
+    ...(provider.inputModalities === undefined && registryEntry.inputModalities !== undefined
+      ? { inputModalities: [...registryEntry.inputModalities] }
+      : {}),
     ...((provider.reasoningEfforts === undefined || hasLegacyClinePassReasoningEfforts(providerName, provider))
       && registryEntry.reasoningEfforts !== undefined
       ? { reasoningEfforts: [...registryEntry.reasoningEfforts] }
@@ -316,6 +351,8 @@ export function routedProviderConfig(providerName: string, provider: OcxProvider
     ...(provider.foldDeveloperRoleToSystem === undefined && registryEntry.foldDeveloperRoleToSystem !== undefined
       ? { foldDeveloperRoleToSystem: registryEntry.foldDeveloperRoleToSystem }
       : {}),
+    ...(provider.singleLeadingSystemMessage === undefined && registryEntry.singleLeadingSystemMessage !== undefined
+      ? { singleLeadingSystemMessage: registryEntry.singleLeadingSystemMessage } : {}),
     ...(provider.reasoningWireFormat === undefined && registryEntry.reasoningWireFormat !== undefined
       ? { reasoningWireFormat: registryEntry.reasoningWireFormat }
       : {}),
@@ -350,5 +387,5 @@ export function routedProviderConfig(providerName: string, provider: OcxProvider
     ...(thinkingBudgetModels ? { thinkingBudgetModels } : {}),
   };
   applyDirectReasoningEffortContracts(registryEntry, resolved, provider);
-  return resolved;
+  return snapshotVertexEnvironment(resolved);
 }

@@ -15,9 +15,10 @@
  * MUST stay a leaf module: imports nothing from server.ts or adapters (kiro-retry imports
  * the shared abort helpers from here).
  */
-import { withSsePreludeDeclineRetry } from "./sse-prelude-retry";
-
 import { clearableDeadline } from "./abort";
+import { isDefiniteContextOverflow } from "./context-overflow-verdict";
+import { errorDestinationLabel, errorDestinationText, type ErrorDestinationLabel } from "./error-destination";
+export { errorDestinationLabel, providerErrorDestinationLabel, errorDestinationText } from "./error-destination";
 import { redactSecretString } from "./redact";
 
 /**
@@ -200,9 +201,9 @@ export function createTransientSendBudget(): TransientSendBudget {
  */
 export class SendBudgetExhaustedError extends Error {
   readonly code = "request_send_budget_exhausted";
-  constructor(label?: string) {
-    super(label
-      ? `request send budget exhausted before dispatch (${label})`
+  constructor(label?: ErrorDestinationLabel) {
+    super(label !== undefined
+      ? `request send budget exhausted before dispatch (${errorDestinationText(label)})`
       : "request send budget exhausted before dispatch");
     this.name = "SendBudgetExhaustedError";
   }
@@ -217,7 +218,7 @@ export class SendBudgetExhaustedError extends Error {
  */
 export class InvalidSendBudgetError extends Error {
   constructor(value: unknown) {
-    super(`invalid upstream send budget: ${String(value)}`);
+    super(`invalid upstream send budget: ${typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : "invalid"}`);
     this.name = "InvalidSendBudgetError";
   }
 }
@@ -312,7 +313,12 @@ export async function releaseResponseBodyBestEffort(
   }
   const cancel = body.cancel().catch(() => {});
   if (!signal) {
-    await Promise.race([cancel, new Promise<void>(resolve => setTimeout(resolve, timeoutMs))]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([cancel, new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
+    } finally {
+      clearTimeout(timer);
+    }
     return;
   }
   await new Promise<void>(resolve => {
@@ -513,6 +519,8 @@ export interface ResetRetryOptions {
   abortSignal?: AbortSignal;
   /** Short host/path label for the retry warn log (no secrets/query strings). */
   label?: string;
+  /** Client error labels are separate from the operational retry-log label. */
+  destination?: ErrorDestinationLabel;
   /** Total upstream sends allowed, including the first one. Not a per-layer retry count. */
   attempts?: number;
   /**
@@ -549,53 +557,6 @@ export interface ResetRetryOptions {
 export interface TransientRetryOptions extends ResetRetryOptions {
   /** Test seam: per-attempt slow budget override (defaults to TRANSIENT_RETRY_SLOW_ATTEMPT_MS). */
   slowAttemptMs?: number;
-  /** Test seam: slow-shed threshold override (defaults to SLOW_SHED_ATTEMPT_MS). */
-  slowShedAttemptMs?: number;
-  /**
-   * Allow ONE extra send when a 502/503/504 arrived after {@link slowAttemptMs}.
-   *
-   * The ChatGPT backend answers capacity pressure slowly, so the elapsed-time guard -- which exists
-   * to stop doubling the latency of a genuinely slow failure -- would otherwise suppress the retry
-   * exactly when it is most useful. Opt-in per caller; the send budget still bounds the total.
-   */
-  retrySlowCapacity?: boolean;
-  /**
-   * Paced extra sends for a CAPACITY verdict, as the waits before each one.
-   *
-   * `retrySlowCapacity` buys one send and only for a SLOW failure; the canonical backend also
-   * sheds a heavy turn in 1-4 seconds, and a run of sheds inside one window outlives a single
-   * retry. A caller that opts in hands over the ladder it is willing to wait (see
-   * {@link CAPACITY_RETRY_DELAYS_MS}); an empty or absent list keeps the previous behaviour
-   * exactly. These sends are additional to `attempts`, never a widening of it, and a
-   * non-capacity failure still returns on the first response.
-   */
-  retryCapacityDeferralsMs?: readonly number[];
-  /**
-   * Paced extra sends for an upstream 429, as the waits before each one.
-   *
-   * Separate from {@link retryCapacityDeferralsMs} because the verdict differs: a capacity answer
-   * means the origin is busy, a 429 means this requester is over a limit. Both arrive before
-   * anything has run, both are spent as ADDITIONAL sends, and neither widens `attempts`. An empty
-   * list keeps 429 exactly as it was -- a non-transient status the caller owns.
-   */
-  retryRateLimitDeferralsMs?: readonly number[];
-  /**
-   * Reports every capacity deferral this call imposed before a resend.
-   *
-   * The caller marked "the send started" before this function, and the absorb waits happen inside
-   * it, so a turn that absorbed twice would otherwise look like a backend that took 17s longer to
-   * answer its HEADERS. Callers subtract the reported total before measuring the origin.
-   */
-  onCapacityWait?: ((waitMs: number) => void) | undefined;
-  /**
-   * Also retry a capacity decline that arrives INSIDE an already-200 SSE body.
-   *
-   * The transient ladder can only act on a status; the ChatGPT backend also declines *after* a 200,
-   * by emitting the prelude and then an overload event. `lib/sse-prelude-retry.ts` holds those
-   * prelude frames and splices a fresh attempt into the same body, so the client never sees the
-   * declined one. Opt-in, and bounded by the same ladder the caller passed above.
-   */
-  retrySsePreludeDecline?: boolean;
   /**
    * How long this caller can wait on an honoured `Retry-After`, defaulting to
    * {@link RETRY_AFTER_CEILING_MS}. It is a deadline, never a clamp: an instruction inside it
@@ -629,14 +590,13 @@ export class UpstreamRetryEvidenceError extends Error {
     /** True when a connection-reset retry already reached the origin. */
     public readonly resetSeen = false,
   ) {
-    const detail = cause instanceof Error ? cause.message : String(cause);
     const kinds: string[] = [];
     if (transientStatuses.length > 0) kinds.push("transient 5xx response(s)");
     if (resetSeen) kinds.push("a credential-visible connection reset");
     super(
       kinds.length > 0
-        ? `upstream fetch failed after ${kinds.join(" and ")}: ${detail}`
-        : `upstream fetch failed: ${detail}`,
+        ? `upstream fetch failed after ${kinds.join(" and ")}`
+        : "upstream fetch failed",
       { cause },
     );
     this.name = "UpstreamRetryEvidenceError";
@@ -696,7 +656,7 @@ export async function fetchWithResetRetry(
   // Zero is zero. The old Math.max(1, ...) floor meant an exhausted budget still bought one
   // more send on every recovery leg, which is most of what made a bounded per-layer retry
   // compose into an unbounded per-request count.
-  if (attempts === 0) throw new SendBudgetExhaustedError(opts.label);
+  if (attempts === 0) throw new SendBudgetExhaustedError(opts.destination ?? (opts.label ? errorDestinationLabel(opts.label) : undefined));
   try {
   let lastError: unknown;
   let sawReset = false;
@@ -709,7 +669,7 @@ export async function fetchWithResetRetry(
     // Reported before the await, one physical send at a time: a send that rejects has still
     // been made, and this helper leaves through four exits (return, reset give-up, non-reset
     // rethrow, abort), so a per-send report is the only shape that is correct on all of them.
-    if (opts.onSendsConsumed?.beforeSend && !opts.onSendsConsumed.beforeSend()) throw new SendBudgetExhaustedError(opts.label);
+    if (opts.onSendsConsumed?.beforeSend && !opts.onSendsConsumed.beforeSend()) throw new SendBudgetExhaustedError(opts.destination ?? (opts.label ? errorDestinationLabel(opts.label) : undefined));
     if (!opts.onSendsConsumed?.beforeSend) opts.onSendsConsumed?.(1);
     try {
       let response: Response;
@@ -762,6 +722,82 @@ export async function fetchWithResetRetry(
   } finally { opts.onSendsConsumed?.close?.(); }
 }
 
+/** Bytes of a 5xx body read to look for a context-overflow verdict; the verdict caps its input too. */
+const CONTEXT_OVERFLOW_PEEK_BYTES = 16_384;
+/** A body that has not arrived by then is not evidence; the peek must never stall the retry. */
+const CONTEXT_OVERFLOW_PEEK_MS = 250;
+// A hypothetical, negated, or configuration-failure mention does not justify suppressing a retry.
+// Inspect the unwrapped provider message, not its JSON spelling or unrelated envelope fields.
+const NON_VERDICT_CONTEXT = /(?:\b(?:not|never|no|neither|nor|if|unless|whether)\b|n['\u2019]t\b)[^.!?\n]{0,100}\b(?:context(?:\s+(?:window|length))?|tokens?|(?:input|prompt)\s+is\s+too\s+long)\b|\b(?:context\s+(?:window|length)|token\s+limit|(?:input|prompt)\s+is\s+too\s+long)\b[^.!?\n]{0,40}\?/i;
+const CONTEXT_CONFIG_FAILURE = /\b(?:fail(?:ed|ure)?|unable|cannot|error)\b[^.!?\n]{0,100}\b(?:configuration|settings|documentation)\b|\b(?:configuration|settings|documentation)\b[^.!?\n]{0,100}\b(?:fail(?:ed|ure)?|unavailable|missing|error)\b/i;
+const CONTEXT_THROUGHPUT = /\bper (?:second|minute|hour|day)\b|\brate limit|\bquota\b|\btpm\b/i;
+
+function retryContextOverflowMessage(message: string): boolean {
+  if (CONTEXT_THROUGHPUT.test(message)) return false;
+  return message.split(/(?<=[.!?])\s+|[\r\n]+/).some(sentence => {
+    if (NON_VERDICT_CONTEXT.test(sentence) || CONTEXT_CONFIG_FAILURE.test(sentence)) return false;
+    const withoutGenericThrottle = sentence.replace(/too many tokens/gi, "");
+    return isDefiniteContextOverflow(503, withoutGenericThrottle)
+      || /\bprompt is too long\b/i.test(sentence);
+  });
+}
+
+/** Up to `maxBytes` of a clone of the body, or what arrived before the deadline. */
+async function peekBodyText(res: Response, maxBytes: number, deadlineMs: number, signal?: AbortSignal): Promise<string> {
+  const reader = res.clone().body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  let emptyChunks = 0;
+  const deadlineAt = performance.now() + deadlineMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop = () => {};
+  const timedOut = new Promise<null>(resolve => {
+    stop = () => resolve(null);
+    timer = setTimeout(stop, deadlineMs);
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
+  });
+  try {
+    while (bytes < maxBytes) {
+      if (signal?.aborted || performance.now() >= deadlineAt) break;
+      const chunk = await Promise.race([reader.read(), timedOut]);
+      if (!chunk || chunk.done) break;
+      if (chunk.value.byteLength === 0) {
+        if (++emptyChunks % 64 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+        continue;
+      }
+      emptyChunks = 0;
+      const bounded = chunk.value.subarray(0, maxBytes - bytes);
+      bytes += bounded.byteLength;
+      text += decoder.decode(bounded, { stream: true });
+    }
+    return text;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+    reader.cancel().catch(() => {});
+  }
+}
+
+/**
+ * True when a transient-status response's body is a definite context-overflow verdict. Peeks a
+ * clone within a byte and time bound, so the caller still receives the untouched body. A slow
+ * or endless body keeps the normal retry unless its observed prefix already proves overflow.
+ * "Too many tokens" alone is not enough here: a 5xx
+ * "Too many tokens, please wait" is a throttle that the retry exists for.
+ */
+async function isContextOverflowResponse(res: Response, signal?: AbortSignal): Promise<boolean> {
+  if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) return false;
+  try {
+    const text = await peekBodyText(res, CONTEXT_OVERFLOW_PEEK_BYTES, CONTEXT_OVERFLOW_PEEK_MS, signal);
+    return text.length > 0 && isDefiniteContextOverflow(res.status, text, retryContextOverflowMessage);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * fetchWithResetRetry plus the caller-selected transient-5xx policy, PRE-STREAM only.
  * A received HTTP error follows that policy; an ambiguous reset's non-replayable
@@ -773,78 +809,11 @@ export async function fetchWithResetRetry(
  * `opts.attempts` is ONE total-send budget covering this layer and the inner reset layer
  * together, so it bounds the real number of upstream requests rather than multiplying.
  */
-/**
- * Extra sends a caller may spend on a CAPACITY verdict, and the waits between them.
- *
- * The canonical backend answers a heavy turn "Our servers are currently overloaded" while the
- * SAME account serves a lighter conversation in the same minute (measured 2026-09-23: 8% shed on
- * one conversation, 0.6% on its sibling). Rejections cluster into windows of minutes, and inside
- * a window the very next attempt succeeds only about half the time, so a single retry cannot ride
- * one out. The waits are deliberately paced: they let a window close instead of spending the
- * client's own retry budget against it. Bounded by the array length, and spent only on a
- * 502/503/504 the caller opted into reading as capacity -- never on a request-shaped error.
- *
- * Measured again at 23:00-23:31 on the same day with the earlier three-rung ladder: every one of
- * the shedding conversation's five failures was PRE-content (absorbable), which is the class this
- * ladder exists for -- so the ladder, not the routing, was the binding constraint. Four rungs and
- * a longer tail cover roughly one more halving of the residual.
- */
-export const CAPACITY_RETRY_DELAYS_MS: readonly number[] = [5_000, 12_000, 25_000, 45_000];
-
-/**
- * A capacity verdict that took this long to COME BACK is a different verdict from a fast one.
- *
- * The ladder above was measured on windows: the backend refuses within seconds, the next attempt
- * has a real chance, and the paced waits let the window close. But on 2026-10-09, again on
- * 2026-10-08 23:49-13:59, the official backend under sustained load answered HEAVY turns
- * (400k+ input) with "overloaded" only after 25-45s of deep queueing, five times in a row per
- * request, while a 1-token probe on the same account completed in 10s. That is a weight-shaped
- * shed: the window is not closed, this request does not fit through it, and resending the same
- * weight after another paced wait repeats the same queue. Each of those requests burned
- * 106-236s of the operator's time to learn what its first slow refusal already said.
- *
- * The first rung is kept regardless of speed (the first refusal is also the cheapest
- * information); from the second slow refusal on, the remaining rungs are skipped and the
- * upstream answer is handed back with its body intact. Fast refusals keep the full ladder.
- */
-export const SLOW_SHED_ATTEMPT_MS = 25_000;
-
-/**
- * Extra sends a caller may spend on an upstream 429, and the waits between them.
- *
- * The plan limiter answers `{"code":"rate_limit_exceeded"}` in about a second, before anything has
- * run, and the next attempt succeeds once the window reopens (measured 2026-10-05/06: five of these
- * on two conversations, and every turn that followed the ladder completed). Nothing executed before
- * the headers arrived, so a resend cannot duplicate work -- the send budget's amplification concern
- * does not apply to this class, exactly as it does not for capacity.
- *
- * Paced rather than immediate: the limiter counts requests in a window, so resending on the same
- * second spends another request against the same window. Three rungs keep a turn alive for half a
- * minute without turning one rejection into a burst.
- */
-export const RATE_LIMIT_RETRY_DELAYS_MS: readonly number[] = [2_000, 8_000, 20_000];
-
-/** Longest `Retry-After` honoured on a 429 before the answer is handed back untouched. */
-export const RATE_LIMIT_RETRY_AFTER_CEILING_MS = 60_000;
-
 export async function fetchWithTransientRetry(
   doFetch: ReplayableFetch,
   opts: TransientRetryOptions = {},
 ): Promise<Response> {
   const budget = normalizeSendAttempts(opts.attempts, TRANSIENT_RETRY_MAX_ATTEMPTS);
-  /**
-   * Capacity sends are ADDITIONAL to the transient budget on purpose.
-   *
-   * That budget exists to stop per-request amplification of RETRIES against a provider that keeps
-   * answering the same way; a capacity verdict is the opposite case -- the provider just said
-   * "not now" about a turn nothing has started, and the operator's whole complaint is that the
-   * turn dies instead of progressing. Each one is still a real send and is reported as such.
-   */
-  const capacityDelays = opts.retryCapacityDeferralsMs ?? [];
-  let capacityRetriesUsed = 0;
-  const rateLimitDelays = opts.retryRateLimitDeferralsMs ?? [];
-  let rateLimitRetriesUsed = 0;
-  const totalBudget = budget + capacityDelays.length + rateLimitDelays.length;
   const slowAttemptMs = opts.slowAttemptMs ?? TRANSIENT_RETRY_SLOW_ATTEMPT_MS;
   const transientStatuses: number[] = [];
   // `attempts` is ONE total-send budget shared with the inner reset layer, not a per-layer
@@ -855,56 +824,10 @@ export async function fetchWithTransientRetry(
   // `transientRetryOn5xx` policy is the first one that does, and multiplying load against an
   // already-failing provider is worse than not retrying at all.
   let sent = 0;
-  /** Set once the opt-in extra send for a SLOW capacity verdict has been spent. */
-  let slowCapacityRetryUsed = false;
-  /**
-   * Wrap a response whose 200 body may turn out to BE the decline.
-   *
-   * This has to run at every return point that can hand an ok response back, not only at the end
-   * of the transient loop. The loop's first statement returns immediately on `res.ok`, so for a
-   * year the wrapper below it was unreachable in exactly the case it was written for: measured
-   * 2026-09-26 09:28/09:38, two native turns carried `Our servers are currently overloaded` inside
-   * a 200 and the wrapper never logged a line because it was never called.
-   */
-  const wrapSseDeclineRetry = (candidate: Response): Response => {
-    if (opts.retrySsePreludeDecline !== true || capacityDelays.length === 0
-      || !candidate.ok || !candidate.body) return candidate;
-    return withSsePreludeDeclineRetry(candidate, {
-      delaysMs: capacityDelays,
-      label: opts.label,
-      signal: opts.abortSignal,
-      // The caller opted in because it knows this endpoint speaks the Responses event protocol, so a
-      // decline that arrives with a wrong or missing content-type must still be caught.
-      acceptAnyContentType: true,
-      resend: async () => {
-        // One more physical send, counted exactly like every send this helper owns.
-        opts.onSendsConsumed?.(1);
-        return await fetchWithResetRetry(rungFetch, innerResetOptions(1), "transient-5xx");
-      },
-    });
-  };
   const countedFetch: ReplayableFetch = (recovery) => {
     // Incremented BEFORE the await so a rejected send still consumes budget; counting only
     // successes would let a reset storm loop without bound.
-    if (opts.onSendsConsumed?.beforeSend && !opts.onSendsConsumed.beforeSend()) throw new SendBudgetExhaustedError(opts.label);
-    sent += 1;
-    const run = () => doFetch(recovery);
-    return opts.onSendsConsumed?.execute ? opts.onSendsConsumed.execute(run) : run();
-  };
-  /**
-   * One physical send the caller has already authorized as an extra rung.
-   *
-   * Capacity and rate-limit rungs are documented as ADDITIONAL to the transient budget: the
-   * provider declined before running the turn, and the whole point of the rung is that the turn
-   * keeps going. Dispatching them through {@link countedFetch} asked the shared gate anyway, so a
-   * request whose base allowance was already spent refused the very send the ladder had just
-   * decided to make. Measured 2026-10-20: ChatGPT answered `server_is_overloaded` inside a 200
-   * prelude, the rung logged `resending in 4000ms (1/1)`, and then failed with
-   * SendBudgetExhaustedError -- the client saw the capacity error the rung exists to absorb.
-   * Accounting still happens at the call sites, which report the rung before dispatching it, and
-   * the rung count itself stays bounded by the delay list.
-   */
-  const rungFetch: ReplayableFetch = (recovery) => {
+    if (opts.onSendsConsumed?.beforeSend && !opts.onSendsConsumed.beforeSend()) throw new SendBudgetExhaustedError(opts.destination ?? (opts.label ? errorDestinationLabel(opts.label) : undefined));
     sent += 1;
     const run = () => doFetch(recovery);
     return opts.onSendsConsumed?.execute ? opts.onSendsConsumed.execute(run) : run();
@@ -917,127 +840,32 @@ export async function fetchWithTransientRetry(
   // sends `countedFetch` already counts. Forwarding the reporter down the `remaining()` path
   // would report each of them twice, which is how a four-send cap becomes a two-send cap. One
   // send is counted once, by the outermost layer that owns the budget.
-  const innerResetOptions = (floor = 0): ResetRetryOptions => ({
+  const innerResetOptions = (): ResetRetryOptions => ({
     ...opts,
-    // `floor` is the capacity lane's one physical send: it is a NEW send the caller authorized,
-    // not a refund of a budget this helper already spent. A reset on that send is still refused
-    // by the inner layer, which is exactly the behaviour the missing allowance should keep.
-    attempts: Math.max(remaining(), floor),
+    attempts: remaining(),
     onSendsConsumed: undefined,
   });
   // Reported in `finally` rather than at each exit: this function returns from five places
   // and throws from one, and a caller sharing the budget across request legs must be told the
   // real count on every one of them.
   try {
-  if (budget === 0) throw new SendBudgetExhaustedError(opts.label);
+  if (budget === 0) throw new SendBudgetExhaustedError(opts.destination ?? (opts.label ? errorDestinationLabel(opts.label) : undefined));
   let attemptStart = Date.now();
   let res = await fetchWithResetRetry(countedFetch, innerResetOptions());
-  for (let attempt = 0; sent < totalBudget; attempt++) {
+  for (let attempt = 0; sent < budget; attempt++) {
     // A non-replayable gateway status was settled after the request body had already left
     // for the origin; retrying it here is the automatic resend the marker exists to forbid.
-    // A 429 only enters this loop when the caller opted into a rate-limit ladder; without one it
-    // keeps its old meaning (a non-transient status the caller owns) and returns here.
-    const rateLimited = res.status === 429 && rateLimitDelays.length > 0;
     // An upstream that answers with the exact `x-should-retry: false` verdict has said the same
     // thing about its own failure, so the ladder stops and hands the response back untouched.
-    if (res.ok || (!isTransientUpstreamStatus(res.status) && !rateLimited) || isNonReplayableResponse(res)
-      || res.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE) {
-      return wrapSseDeclineRetry(res);
-    }
+    if (res.ok || !isTransientUpstreamStatus(res.status) || isNonReplayableResponse(res)
+      || res.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE) return res;
+    if (opts.abortSignal?.aborted || Date.now() - attemptStart > slowAttemptMs) return res;
+    // A 5xx that says the input does not fit is deterministic: resending the same body is
+    // refused the same way, so it goes back for the caller to classify (#8127).
+    if (await isContextOverflowResponse(res, opts.abortSignal)) return res;
     // Checked before cancelResponseBodyBestEffort so an already-aborted caller never receives
     // a response whose body we just cancelled.
     if (opts.abortSignal?.aborted) return res;
-    // Capacity lane, checked BEFORE the slow gate: the canonical backend's shed answers arrive in
-    // anywhere from 1s to 36s (measured 2026-09-23), so gating on elapsed time missed the fast
-    // half of them entirely.
-    if ((res.status === 502 || res.status === 503 || res.status === 504)
-      && capacityRetriesUsed < capacityDelays.length) {
-      const attemptMs = Date.now() - attemptStart;
-      const slowShedMs = opts.slowShedAttemptMs ?? SLOW_SHED_ATTEMPT_MS;
-      if (capacityRetriesUsed > 0 && attemptMs >= slowShedMs) {
-        console.warn(
-          `[upstream-retry] capacity ${res.status}${opts.label ? ` (${opts.label})` : ""} after ${(attemptMs / 1000).toFixed(1)}s of queueing — slow weight-shaped shed; skipping the remaining ${capacityDelays.length - capacityRetriesUsed} rung(s) and handing the answer back`,
-        );
-        return res;
-      }
-      const waitMs = capacityDelays[capacityRetriesUsed]!;
-      capacityRetriesUsed += 1;
-      console.warn(
-        `[upstream-retry] capacity ${res.status}${opts.label ? ` (${opts.label})` : ""} — absorbing: waiting ${waitMs}ms before resend ${capacityRetriesUsed}/${capacityDelays.length}`,
-      );
-      cancelResponseBodyBestEffort(res);
-      await sleepWithAbort(waitMs, opts.abortSignal);
-      opts.onCapacityWait?.(waitMs);
-      attemptStart = Date.now();
-      transientStatuses.push(res.status);
-      try {
-        // A rung is a send the ladder already authorized; report it, then dispatch it without
-        // asking the base allowance again (see rungFetch).
-        opts.onSendsConsumed?.(1);
-        res = await fetchWithResetRetry(rungFetch, innerResetOptions(1), "transient-5xx");
-      } catch (err) {
-        if (err instanceof SendBudgetExhaustedError) throw err;
-        throw new UpstreamRetryEvidenceError(transientStatuses, err);
-      }
-      continue;
-    }
-    // Rate-limit lane: the plan limiter's verdict, absorbed with pacing. Headers-only by
-    // construction -- the limiter refuses before the turn runs -- so a resend cannot duplicate a
-    // step, and an explicit Retry-After is honoured in full when it fits the ceiling.
-    if (rateLimited) {
-      if (rateLimitRetriesUsed >= rateLimitDelays.length) {
-        console.warn(
-          `[upstream-retry] rate limited 429${opts.label ? ` (${opts.label})` : ""} — ladder exhausted after `
-          + `${rateLimitRetriesUsed} absorb(s); handing the answer back`,
-        );
-        return res;
-      }
-      const instructed = retryAfterDelayMs(res.headers);
-      if (instructed !== undefined && instructed > RATE_LIMIT_RETRY_AFTER_CEILING_MS) {
-        console.warn(
-          `[upstream-retry] rate limited 429${opts.label ? ` (${opts.label})` : ""} — Retry-After `
-          + `${Math.round(instructed / 1000)}s exceeds the ceiling; handing the answer back`,
-        );
-        return res;
-      }
-      const waitMs = instructed ?? rateLimitDelays[rateLimitRetriesUsed]!;
-      rateLimitRetriesUsed += 1;
-      console.warn(
-        `[upstream-retry] rate limited 429${opts.label ? ` (${opts.label})` : ""} — absorbing: waiting ${waitMs}ms before resend ${rateLimitRetriesUsed}/${rateLimitDelays.length}`,
-      );
-      cancelResponseBodyBestEffort(res);
-      await sleepWithAbort(waitMs, opts.abortSignal);
-      attemptStart = Date.now();
-      transientStatuses.push(res.status);
-      try {
-        opts.onSendsConsumed?.(1);
-        res = await fetchWithResetRetry(rungFetch, innerResetOptions(1), "transient-5xx");
-      } catch (err) {
-        if (err instanceof SendBudgetExhaustedError) throw err;
-        throw new UpstreamRetryEvidenceError(transientStatuses, err);
-      }
-      continue;
-    }
-    // Everything that is NOT a capacity verdict keeps the caller's original budget, even when the
-    // capacity rungs below have not been spent: the extra sends exist for "the origin said not now"
-    // and must never widen the general transient ladder (a forward pool that retries its own 429s
-    // and 500s is the amplification the send budget was built to stop).
-    if (sent >= budget) return res;
-    if (Date.now() - attemptStart > slowAttemptMs) {
-      // The ChatGPT backend's capacity verdicts arrive SLOWLY: on 2026-09-23 one conversation was
-      // answered `Our servers are currently overloaded` after 8-57 seconds, every one of them past
-      // this 15s guard, so the transient layer never resent and the caller saw a bare 502/503 on a
-      // lane where the very next attempt usually succeeds. A caller that opted in gets exactly ONE
-      // extra send for a slow capacity status; the elapsed-time guard still stops everything else.
-      const capacityStatus = res.status === 502 || res.status === 503 || res.status === 504;
-      if (!(opts.retrySlowCapacity === true && capacityStatus && !slowCapacityRetryUsed && remaining() > 0)) {
-        return res;
-      }
-      slowCapacityRetryUsed = true;
-      console.warn(
-        `[upstream-retry] slow ${res.status}${opts.label ? ` (${opts.label})` : ""} treated as a capacity verdict - one extra send`,
-      );
-    }
     const instructedDelay = retryAfterDelayMs(res.headers);
     // The deadline is the CALLER'S, not this module's default. Reading the constant directly
     // broke it in both directions: a caller with a 30s budget slept the full 45s an upstream
@@ -1076,9 +904,8 @@ export async function fetchWithTransientRetry(
       throw new UpstreamRetryEvidenceError(transientStatuses, err);
     }
   }
-  // Any remaining ok response goes through the same wrapper as the early return above (the helper
-  // is idempotent about the gate); a budget-exhausted 5xx is returned with its body intact.
-  return wrapSseDeclineRetry(res);
+  // Budget exhausted: the last response is returned with its body intact.
+  return res;
   } finally {
     try { opts.onSendsConsumed?.(sent); } finally { opts.onSendsConsumed?.close?.(); }
   }

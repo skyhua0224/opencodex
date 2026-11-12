@@ -34,7 +34,7 @@ export function assertChatCompletionsRoutingBody(raw: unknown): asserts raw is C
 // Pi's "off" thinking level onto it (src/clients/config-export.ts). Dropping it here let a
 // provider default re-enable thinking the caller had explicitly turned off — and for the
 // Anthropic families that think by default, omission is not the same as disabled.
-const OUTPUT_CONFIG_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+export const OUTPUT_CONFIG_EFFORTS: ReadonlySet<string> = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const OUTPUT_CONFIG_SUMMARIES = new Set(["auto", "concise", "detailed", "none"]);
 
 export function contentToText(content: unknown): string {
@@ -436,6 +436,18 @@ function resolveReasoningSummary(raw: Rec): string | undefined {
   return undefined;
 }
 
+function resolveThinkingEnabled(raw: Rec): boolean | undefined {
+  return isRec(raw.reasoning) && typeof raw.reasoning.enabled === "boolean" ? raw.reasoning.enabled
+    : isRec(raw.thinking) && ["enabled", "disabled"].includes(String(raw.thinking.type)) ? raw.thinking.type === "enabled" : undefined;
+}
+
+/** Client delivery only: never put this default in the upstream body or parsed options. */
+export function chatRawReasoningVisible(raw: Rec): boolean {
+  if (resolveReasoningSummary(raw) === "none") return false;
+  const enabled = resolveThinkingEnabled(raw);
+  return enabled ?? resolveReasoningEffort(raw) !== "none";
+}
+
 /**
  * Translate an OpenAI Chat Completions request body into a /v1/responses request body.
  * Throws ChatCompletionsRequestError (-> 400) on malformed input.
@@ -672,9 +684,11 @@ function applyChatSettings(raw: ChatCompletionsRoutingBody, body: Rec): void {
 
   const effort = resolveReasoningEffort(raw);
   const summary = resolveReasoningSummary(raw);
-  if (effort || summary !== undefined) {
+  const enabled = resolveThinkingEnabled(raw);
+  if (effort || summary !== undefined || enabled !== undefined) {
     body.reasoning = {
       ...(effort ? { effort } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
       summary: summary ?? "auto",
     };
   }

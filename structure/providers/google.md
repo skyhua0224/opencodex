@@ -2,7 +2,24 @@
 
 Created: 2026-10-16 | Updated: 2026-10-18 | Version: 1.2 (Vertex per-key project)
 
+## Streaming input accounting
+
+Google-family SSE parsing counts new decoded text incrementally and waits for a newly received
+newline before splitting an incomplete line. Fragmentation therefore does not cause repeated
+UTF-8 encoding or rescanning of the growing prefix. The existing per-frame limit, terminal
+requirements and heartbeat batching remain in force. Replacement strings, including decoder
+EOF output, retain the [shared byte-accounting contract](../transports/byte-accounting.md#stream-buffer-accounting).
+
 ## Vertex API-key endpoint selection
+
+Vertex requests may use host ADC without an API key. The ambient API key stays out of generic provider configuration: `src/providers/vertex-environment-authority.ts` keeps a keyed process-local digest and observed generation with the selected route, and only the Google adapter reads the key. For ADC, routed project and location are captured and rechecked before dispatch. `src/lib/gcp-adc.ts` identifies file and marker sources by keyed content digest and observed generation, checks the source before and after token exchange, and binds its identity to the built request. Shared token refresh has independently cancellable waiters. `src/server/responses/request-transport.ts` checks the provider and request binding after pacing, transfers it on rebuild, and checks the final selection, target and credential after plugin rewrites. The `project: "auto"` auxiliary probe checks the same selection before sending. Unreadable credentials fail closed. A service-account marker selects its named credential instead of the ambient key. Metadata identity changes and an external A→B→A change entirely between observations cannot be detected locally. `tests/adapters/google/gcp-adc.test.ts` covers synthetic key, ADC and physical-dispatch boundaries.
+
+Vertex rejects forward authentication before registry normalization, including a canonical row
+whose saved adapter differs from its registry transport. A credential rebuild during
+schema repair retains the repaired body only if the rebuilt original body is unchanged; otherwise
+it refuses the replay. New dashboard presets select a static catalog explicitly, while older rows
+with no `liveModels` value retain live discovery without adding an implicit undiscovered default.
+The Settings toggle remains editable for Vertex, including canonical rows with old saved URLs.
 
 `src/adapters/google-vertex-endpoint.ts` selects the Vertex endpoint once per request and the
 same selection feeds the thought-signature replay namespace. API keys follow explicit provider
@@ -58,6 +75,7 @@ The management helper also owns the locked provider-deletion callback, preservin
 selection, custom-model/context-cap removal, persistence and subsequent marker cleanup order.
 `src/providers/gcp-credential-cleanup.ts` cleans removed markers after config persistence, including CLI `provider add --force` overwrites, under the
   config mutation lock, retaining credentials still referenced by any persisted provider. CLI overwrite captures both live and latest durable rows under that lock. Management overwrite reuses `snapshotProviderGcpCredentialMarkers`; CLI and management deletion use `commitProviderGcpCredentialRemoval` to capture live and valid durable markers and persist removal without releasing the lock. Failed saves and refused CLI additions do not clean credentials.
+CLI provider add and removal keep synchronous post-save cleanup inside the same config-root ACL admission as publication; cleanup failures retain the existing warning that configuration removal remains committed.
 Reference retention compares OS account identities across both `gcp-sa:` and `keychain:`
 spellings. `src/providers/key-store.ts` leaves GCP markers stored during ordinary keychain
 store/restore and refuses to restore GCP JSON through a keychain alias; the shared classification
@@ -98,6 +116,8 @@ Other Google wires without the opt-in, non-Gemini models and uninitialized adapt
 explicit wire summary none win. Eligible CCA, Vertex and direct Gemini requests use
 `includeThoughts: true` only when provider opt-in and per-request display both allow it. Thought signatures remain attached
 to their tool calls independently; they never become Anthropic thinking signatures.
+For CCA Argon summaries, the adapter also repeats the selected wire suffix tier as `thinkingLevel`;
+when summaries are disabled, Argon and the web-search sidecar retain their suffix-only request shape.
 
 The visibility marker is the boolean `thought: true`, not the presence of a `thoughtSignature`
 or the wording of the text. An unmarked signed text part remains ordinary assistant output;
@@ -135,6 +155,19 @@ A first `functionCall` that still has no real signature after replay receives th
 `skip_thought_signature_validator` sentinel through `applyAntigravityThoughtSignatureFallback`, on
 Antigravity, Vertex and AI Studio alike. AI Studio gained it for combo hops that hand Gemini a call
 another model issued (#7298); non-Gemini model ids never receive it.
+An upstream rejection clears the session's replay entry whether it arrives inside a 200 body or
+stream or as a real HTTP 400: the Antigravity/Vertex `fetchResponse` wrapper in
+`src/adapters/google.ts` reads a clone of the final 400 body and runs the same clear-on-invalid
+check, because the dispatcher reports a non-ok response without calling the adapter parsers. The
+400 status itself counts as an invalid-argument rejection for the session clear, since the
+normalized error text keeps only Google's message and not its status enum. The
+next turn therefore signs its first call with the sentinel instead of replaying a session-cached
+rejected value until TTL expiry (#8054). Durable-store eviction keeps its narrower gate: only a
+rejection whose text names a signature evicts the injected call ids, so a generic tool-schema
+`INVALID_ARGUMENT` cannot destroy valid durable signatures, and a durable entry behind a generic
+rejection stays until its TTL. The rejected request itself is not resent; `payload-rejected` stays
+resend-is-futile. `tests/adapters/google/google-signature-history-roundtrip.test.ts` drives the
+400 through `fetchResponse` on both modes.
 
 `src/adapters/openai-responses/passthrough.ts` removes item-level `extra_content` through
 `stripProviderInputItemMetadata` in `src/adapters/openai-responses/request-strips.ts` only for

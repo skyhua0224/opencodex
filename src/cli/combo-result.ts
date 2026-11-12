@@ -6,7 +6,7 @@ import { printCatalogResult } from "./catalog-command-result";
 const ENUMS: Readonly<Record<string, readonly (string | null)[]>> = {
   strategy: ["failover", "round-robin", "random", "least-used", "reset-window", "jev"],
   defaultEffort: [null, "low", "medium", "high", "xhigh", "max", "ultra"],
-  defaultEffortMode: ["fallback", "force"], reasoningEffortMode: ["strict", "adaptive"],
+  defaultEffortMode: ["fallback", "force"], reasoningEffortMode: ["strict", "adaptive"], jevEffortMode: ["decide", "client"],
   imageInput: ["auto", "disabled"], cooldownWaitPolicy: ["before-last-resort"],
 };
 const STRINGS = new Set(["alias", "displayName", "description", "decisionProvider", "decisionModel"]);
@@ -39,6 +39,13 @@ function publicCombo(value: unknown): Record<string, unknown> {
       const tiers = normalizeJevQuotaTiers(child);
       if (!tiers) invalid();
       result[key] = tiers;
+      continue;
+    } else if (key === "cooldownReprobe") {
+      if (!record(child) || typeof child.enabled !== "boolean"
+        || Object.keys(child).some(field => field !== "enabled" && field !== "intervalMs")) invalid();
+      if (child.intervalMs !== undefined && (typeof child.intervalMs !== "number"
+        || !Number.isSafeInteger(child.intervalMs) || child.intervalMs < 1000 || child.intervalMs > 86_400_000)) invalid();
+      result[key] = { enabled: child.enabled, ...(child.intervalMs !== undefined ? { intervalMs: child.intervalMs } : {}) };
       continue;
     } else if (key === "sessionPin") {
       const pin = normalizeJevSessionPin(child);
