@@ -17,6 +17,12 @@ import { readAntigravityWireSnapshot, writeAntigravityWireSnapshot, type Antigra
 /** Current Antigravity Flash generation. */
 const GEMINI_FLASH_CURRENT = "gemini-3.8-flash";
 
+/** Gemini 4 Hydrogen, the four-tier replacement for Gemini 3.8 Flash. */
+const GEMINI_HYDROGEN = "gemini-4-hydrogen";
+
+/** Gemini 4 Carbon, a Gemini 4 frontier model served by the Antigravity CLI family. */
+const GEMINI_CARBON = "gemini-4-carbon";
+
 /**
  * Gemini 4 Argon. Like 3.8 it publishes one wire id per tier (`-low/-medium/-high`) and no
  * `-tiered` row, verified 2026-10-14 against live CCA. CCA serves these ids only to the CLI
@@ -103,6 +109,13 @@ const ANTIGRAVITY_PICKER_MODEL_BY_WIRE_ID: Record<string, string> = {
   "gemini-4-argon-low": GEMINI_ARGON,
   "gemini-4-argon-medium": GEMINI_ARGON,
   "gemini-4-argon-high": GEMINI_ARGON,
+  "gemini-4-hydrogen-low": GEMINI_HYDROGEN,
+  "gemini-4-hydrogen-medium": GEMINI_HYDROGEN,
+  "gemini-4-hydrogen-high": GEMINI_HYDROGEN,
+  "gemini-4-hydrogen-xhigh": GEMINI_HYDROGEN,
+  "gemini-4-carbon-low": GEMINI_CARBON,
+  "gemini-4-carbon-medium": GEMINI_CARBON,
+  "gemini-4-carbon-high": GEMINI_CARBON,
   "gemini-3.8-flash-low": "gemini-3.8-flash",
   "gemini-3.8-flash-medium": "gemini-3.8-flash",
   "gemini-3.8-flash-high": "gemini-3.8-flash",
@@ -119,7 +132,7 @@ const ANTIGRAVITY_WIRE_IDS_BY_PICKER_MODEL: Record<string, string[]> = Object.en
 
 const ANTIGRAVITY_DISCOVERY_EFFORTS = ["low", "medium", "high"] as const;
 type AntigravityDiscoveryEffort = typeof ANTIGRAVITY_DISCOVERY_EFFORTS[number];
-type AntigravityEffortWireModelIds = Partial<Record<AntigravityDiscoveryEffort, string>>;
+type AntigravityEffortWireModelIds = Partial<Record<AntigravityDiscoveryEffort, string>> & { xhigh?: string };
 
 function isAntigravityDiscoveryEffort(value: string): value is AntigravityDiscoveryEffort {
   return (ANTIGRAVITY_DISCOVERY_EFFORTS as readonly string[]).includes(value);
@@ -193,6 +206,8 @@ function collapsesIntoKnownPickerModel(candidateId: string): boolean {
 export const ANTIGRAVITY_MODEL_EFFORTS: Record<string, string[]> = {
   // No `minimal`: Google documents it as an error for this generation, and CCA exposes only
   // the three tiers. Argon documents the same ladder (`minimal` is an HTTP 400).
+  [GEMINI_HYDROGEN]: ["low", "medium", "high", "xhigh"],
+  [GEMINI_CARBON]: ["low", "medium", "high"],
   [GEMINI_ARGON]: ["low", "medium", "high"],
   "gemini-3.8-flash": ["low", "medium", "high"],
   [CLAUDE_OPUS_55]: ["low", "medium", "high"],
@@ -205,6 +220,17 @@ export const ANTIGRAVITY_MODEL_EFFORTS: Record<string, string[]> = {
 
 // ── Effort → wire model map for Gemini base models ──
 const ANTIGRAVITY_EFFORT_WIRE_MAP: Record<string, Record<string, string>> = {
+  [GEMINI_HYDROGEN]: {
+    low: "gemini-4-hydrogen-low",
+    medium: "gemini-4-hydrogen-medium",
+    high: "gemini-4-hydrogen-high",
+    xhigh: "gemini-4-hydrogen-xhigh",
+  },
+  [GEMINI_CARBON]: {
+    low: "gemini-4-carbon-low",
+    medium: "gemini-4-carbon-medium",
+    high: "gemini-4-carbon-high",
+  },
   // 3.8 publishes one wire id per tier and no `-tiered` row, so its efforts ride the suffix.
   // This is the 3.6 shape, not the 3.7 one. Argon has the same shape.
   [GEMINI_ARGON]: {
@@ -245,7 +271,7 @@ const ANTIGRAVITY_EFFORT_WIRE_MAP: Record<string, Record<string, string>> = {
  * `gemini-3.1-pro` is deliberately absent: its `high` rung is `gemini-pro-agent`, which carries
  * no tier suffix, so there the level is the only thing naming the effort.
  */
-const ANTIGRAVITY_SUFFIX_TIER_MODELS = new Set([GEMINI_ARGON, "gemini-3.8-flash", CLAUDE_OPUS_55, CLAUDE_SONNET_55]);
+const ANTIGRAVITY_SUFFIX_TIER_MODELS = new Set([GEMINI_HYDROGEN, GEMINI_CARBON, GEMINI_ARGON, "gemini-3.8-flash", CLAUDE_OPUS_55, CLAUDE_SONNET_55]);
 
 /**
  * Suffix-tier models that withhold `thought: true` text unless the request ALSO names its tier
@@ -297,6 +323,8 @@ function completeDiscoveredEffortWireModelIds(
 
 // ── Default effort per Gemini base model ──
 const ANTIGRAVITY_DEFAULT_EFFORT: Record<string, string> = {
+  [GEMINI_HYDROGEN]: "high",
+  [GEMINI_CARBON]: "medium",
   // Google's documented thinking_level default, and the tier CCA marks `recommended`.
   [GEMINI_ARGON]: "medium",
   "gemini-3.8-flash": "medium",
@@ -364,13 +392,12 @@ export const ANTIGRAVITY_MODEL_ALIASES: Record<string, string> = {
   ...ANTIGRAVITY_COMPATIBILITY_MODEL_ALIASES,
 };
 
-// Static picker lineup: collapsed base models only, exactly "3.8 / 4 / 5.5 / 5.5" (2026-10-14).
+// Static picker lineup: collapsed base models only, exactly Hydrogen / Carbon / 3.8 Flash.
 // Anything else reaches the picker only when live discovery returns it.
 export const ANTIGRAVITY_MODELS = [
+  GEMINI_HYDROGEN,
+  GEMINI_CARBON,
   GEMINI_FLASH_CURRENT,
-  GEMINI_ARGON,
-  CLAUDE_OPUS_55,
-  CLAUDE_SONNET_55,
 ];
 
 /**
@@ -383,6 +410,9 @@ export const ANTIGRAVITY_MODELS = [
  */
 export const ANTIGRAVITY_KNOWN_PICKER_MODELS: readonly string[] = [
   ...ANTIGRAVITY_MODELS,
+  GEMINI_ARGON,
+  CLAUDE_OPUS_55,
+  CLAUDE_SONNET_55,
   GEMINI_FLASH_PREVIOUS,
   "gemini-3-flash",
   "gemini-3.5-flash-lite",
@@ -400,6 +430,13 @@ function isKnownAntigravityPickerModelId(value: string): boolean {
 
 // Context windows from the upstream `:fetchAvailableModels` maxTokens per model.
 const ANTIGRAVITY_WIRE_MODEL_CONTEXT_WINDOWS: Record<string, number> = {
+  "gemini-4-hydrogen-low": 1_048_576,
+  "gemini-4-hydrogen-medium": 1_048_576,
+  "gemini-4-hydrogen-high": 1_048_576,
+  "gemini-4-hydrogen-xhigh": 1_048_576,
+  "gemini-4-carbon-low": 1_048_576,
+  "gemini-4-carbon-medium": 1_048_576,
+  "gemini-4-carbon-high": 1_048_576,
   "claude-opus-5-5-low": 1_000_000,
   "claude-opus-5-5-medium": 1_000_000,
   "claude-opus-5-5-high": 1_000_000,
@@ -425,6 +462,8 @@ const ANTIGRAVITY_WIRE_MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 };
 
 export const ANTIGRAVITY_MODEL_CONTEXT_WINDOWS: Record<string, number> = {
+  [GEMINI_HYDROGEN]: 1_048_576,
+  [GEMINI_CARBON]: 1_048_576,
   // Collapsed base IDs — explicit entries for the picker.
   [GEMINI_ARGON]: 1_048_576,
   "gemini-3.8-flash": 1_048_576,
@@ -446,6 +485,8 @@ export const ANTIGRAVITY_MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 };
 
 export const ANTIGRAVITY_MODEL_INPUT_MODALITIES: Record<string, string[]> = {
+  [GEMINI_HYDROGEN]: ["text", "image"],
+  [GEMINI_CARBON]: ["text", "image"],
   [GEMINI_ARGON]: ["text", "image"],
   [CLAUDE_OPUS_55]: ["text", "image"],
   [CLAUDE_SONNET_55]: ["text", "image"],
@@ -856,7 +897,9 @@ export function resolveAntigravityEffortWireModel(
     // `high` before its own lookup, so a static path that skipped the clamp answered `medium`
     // for the same request: one input, two tiers, decided by whether discovery happened to run.
     const requested = suffixTiered && effort
-      ? resolveAntigravityThinkingLevel(effort) ?? effort
+      ? (modelId === GEMINI_HYDROGEN && effort === "xhigh"
+        ? "xhigh"
+        : resolveAntigravityThinkingLevel(effort) ?? effort)
       : effort;
     if (requested && Object.hasOwn(effortMap, requested)) {
       const wireModelId = effortMap[requested]!;

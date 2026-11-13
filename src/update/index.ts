@@ -50,6 +50,7 @@ import { runPosixInstallerSync } from "./posix-install-supervisor.mjs";
 import { runWindowsInstallerSync } from "./npm-install.mjs";
 import { protectOrchestratedWorkerSignals } from "./orchestrated-child.mjs";
 import type { OrchestratedChildArgs } from "./orchestrated-arguments.mjs";
+import { forkInstallSpec, resolveForkRelease } from "./fork-release.mjs";
 import { PNPM_READ_CWD, withPnpmCommandCwd, pnpmReadEnvironment } from "./pnpm-read-policy.mjs";
 import {
   freshServingPid, hasRestartableServiceManager, readParentPid, readServiceManagerPid, restartServiceManagerJob,
@@ -359,9 +360,13 @@ export function updateCommand(installer: Installer, tag: Channel, resolvedVersio
   // Immutable target: when the registry resolved a concrete version, install exactly
   // that version — the dist-tag can move between resolution and install (TOCTOU).
   const target = resolvedVersion || tag;
-  if (installer === "bun") return { bin: "bun", args: ["add", "-g", `${PKG}@${target}`] };
+  const forkSpec = isForkReleaseVersion(target)
+    ? forkInstallSpec(target, target.startsWith("v") ? target : `v${target}`)
+    : null;
+  const packageSpec = forkSpec ?? `${PKG}@${target}`;
+  if (installer === "bun") return { bin: "bun", args: ["add", "-g", packageSpec] };
   if (installer === "pnpm") {
-    return { bin: "pnpm", args: ["add", "-g", "--allow-build=bun", `${PKG}@${target}`] };
+    return { bin: "pnpm", args: ["add", "-g", "--allow-build=bun", packageSpec] };
   }
   const bin = "npm";
   // npm 12 blocks dependency lifecycle scripts by default, and bun's postinstall is what
@@ -370,8 +375,12 @@ export function updateCommand(installer: Installer, tag: Channel, resolvedVersio
   // cannot start (#8361). npm 6 through 11 run bun's postinstall anyway and install with the
   // flag on global installs, so it is unconditional rather than version-gated; some npm 11
   // releases print an "Unknown cli config" warning for it and still install.
-  const args = ["install", "-g", "--allow-scripts=bun", `${PKG}@${target}`];
+  const args = ["install", "-g", "--allow-scripts=bun", packageSpec];
   return { bin, args };
+}
+
+function isForkReleaseVersion(version: string): boolean {
+  return /^\d+\.\d+\.\d+-skyhua\.\d+$/.test(version.trim());
 }
 
 /** Human-readable form of {@link updateCommand}, used in the update prompt label. */
@@ -395,6 +404,14 @@ export function checkUpdatePackageIntegrity(
   installer: Installer = detectInstall(),
   owner?: PnpmGlobalOwner,
 ): { ok: true; integrity: string } | { ok: false; reason: string } | { ok: "skipped"; reason: string } {
+  if (version && isForkReleaseVersion(version) && !process.env.OCX_UPDATE_SPEC?.trim()) {
+    const release = resolveForkRelease("latest");
+    if (!release || release.version !== version) {
+      return { ok: "skipped", reason: `fork release ${version} is not currently readable` };
+    }
+    if (release.digest) return { ok: true, integrity: release.digest };
+    return { ok: "skipped", reason: `fork release ${version} publishes no asset digest` };
+  }
   const resolvedOwner = installer === "pnpm" ? selectedPnpmOwner(owner) : undefined;
   if (installer === "pnpm" && !resolvedOwner) {
     return { ok: false, reason: "could not identify pnpm's owning global installation" };

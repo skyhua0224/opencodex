@@ -40,9 +40,14 @@ describe("npm update allows bun's postinstall (#8361)", () => {
     // The launcher is plain Node and runs before this module loads, so it repeats the argv.
     // Source-pinned because loading it executes the CLI.
     const launcher = readFileSync(repoPath("bin", "ocx.mjs"), "utf8");
-    expect(launcher).toContain('["install", "-g", "--allow-scripts=bun", `${PKG}@${selector}`]');
-    // The manual-update failure hint and the fatal runtime message name the same command.
-    expect(launcher).toContain('"npm install -g --allow-scripts=bun @bitkyc08/opencodex"');
-    expect(launcher).toContain('["install", "-g", "--allow-scripts=bun", `${PKG}@${latest || tag}`]');
+    expect(launcher).toContain('import { forkInstallSpec, resolveForkRelease }');
+    expect(launcher).toContain('["install", "-g", "--allow-scripts=bun", installSpec ?? ""]');
+    expect(launcher).toContain("fork release or");
+  });
+
+  test("a fork release resolves to its GitHub tarball", () => {
+    expect(updateCommand("npm", "latest", "2.100.2-skyhua.1").args.at(-1)).toBe(
+      "https://github.com/skyhua0224/opencodex/releases/download/v2.100.2-skyhua.1/opencodex-2.100.2-skyhua.1.tgz",
+    );
   });
 });

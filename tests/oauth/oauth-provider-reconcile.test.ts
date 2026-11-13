@@ -263,10 +263,9 @@ describe("OAuth provider reconciliation", () => {
     const provider = config.providers["google-antigravity"];
     expect(provider.defaultModel).toBe("gemini-3.5-flash-low");
     expect(provider.models).toEqual([
+      "gemini-4-hydrogen",
+      "gemini-4-carbon",
       "gemini-3.8-flash",
-      "gemini-4-argon",
-      "claude-opus-5-5",
-      "claude-sonnet-5-5",
     ]);
     expect(provider.models).not.toContain("gemini-3.5-flash-low");
     expect(provider.models).not.toContain("gemini-3.6-flash");
@@ -324,7 +323,7 @@ describe("OAuth provider reconciliation", () => {
 
     upsertOAuthProvider(config, "google-antigravity");
     expect(config.providers["google-antigravity"].liveModels).toBe(true);
-    expect(config.providers["google-antigravity"].models).toHaveLength(4);
+    expect(config.providers["google-antigravity"].models).toHaveLength(3);
   });
 
   test("an explicit 3.7 default survives the 3.8 launch while its capabilities refresh", () => {

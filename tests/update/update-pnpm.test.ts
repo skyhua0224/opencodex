@@ -663,8 +663,8 @@ describe("shared registry integrity pre-flight", () => {
   test("both launcher and Bun worker use the shared helper before stopping", () => {
     const launcher = readFileSync(join(dirname(import.meta.dir), "..", "bin", "ocx.mjs"), "utf8");
     const update = readFileSync(join(dirname(import.meta.dir), "..", "src", "update", "index.ts"), "utf8");
-    expect(launcher).toContain("checkRegistryPackageIntegrity");
-    expect(launcher.indexOf("checkRegistryPackageIntegrity")).toBeLessThan(launcher.indexOf("Stopping the running proxy"));
+    expect(launcher).toContain("resolveForkRelease");
+    expect(launcher.indexOf("resolveForkRelease")).toBeLessThan(launcher.indexOf("Stopping the running proxy"));
     expect(update).toContain("checkRegistryPackageIntegrity");
   });
 });

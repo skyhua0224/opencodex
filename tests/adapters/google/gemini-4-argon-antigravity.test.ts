@@ -95,15 +95,14 @@ describe("Gemini 4 Argon on Antigravity", () => {
   });
 
   test("is a collapsed picker row with the 3.8 ladder shape", () => {
-    expect(ANTIGRAVITY_MODELS).toContain("gemini-4-argon");
+    expect(ANTIGRAVITY_KNOWN_PICKER_MODELS).toContain("gemini-4-argon");
     for (const wire of ["gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high"]) {
       expect(ANTIGRAVITY_MODELS).not.toContain(wire);
       expect(ANTIGRAVITY_MODEL_CONTEXT_WINDOWS[wire]).toBe(1_048_576);
     }
     const entry = PROVIDER_REGISTRY.find(candidate => candidate.id === "google-antigravity");
-    expect(entry?.models).toContain("gemini-4-argon");
-    // Argon is gated to AI Ultra / Enterprise, so it must not become the default.
-    expect(entry?.defaultModel).toBe("gemini-3.8-flash");
+    expect(entry?.models).not.toContain("gemini-4-argon");
+    expect(entry?.defaultModel).toBe("gemini-4-hydrogen");
     expect(ANTIGRAVITY_MODEL_EFFORTS["gemini-4-argon"]).toEqual(["low", "medium", "high"]);
     expect(ANTIGRAVITY_MODEL_CONTEXT_WINDOWS["gemini-4-argon"]).toBe(1_048_576);
     expect(ANTIGRAVITY_MODEL_INPUT_MODALITIES["gemini-4-argon"]).toEqual(["text", "image"]);
@@ -245,11 +244,23 @@ describe("Antigravity User-Agent selection", () => {
   });
 });
 
-describe("Antigravity static lineup (3.8 / 4 / 5.5 / 5.5)", () => {
-  test("is exactly the four confirmed base models", () => {
-    expect(ANTIGRAVITY_MODELS).toEqual(["gemini-3.8-flash", "gemini-4-argon", "claude-opus-5-5", "claude-sonnet-5-5"]);
+describe("Antigravity static lineup (Hydrogen / Carbon / 3.8 Flash)", () => {
+  test("is exactly the three current base models", () => {
+    expect(ANTIGRAVITY_MODELS).toEqual(["gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash"]);
     const entry = PROVIDER_REGISTRY.find(candidate => candidate.id === "google-antigravity");
     expect(entry?.models).toEqual(ANTIGRAVITY_MODELS);
+  });
+
+  test("Hydrogen replaces 3.8 Flash and exposes the xhigh tier", async () => {
+    expect(ANTIGRAVITY_MODELS).toEqual(["gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash"]);
+    expect(ANTIGRAVITY_MODEL_EFFORTS["gemini-4-hydrogen"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(ANTIGRAVITY_MODEL_CONTEXT_WINDOWS["gemini-4-hydrogen"]).toBe(1_048_576);
+    expect(ANTIGRAVITY_MODEL_INPUT_MODALITIES["gemini-4-hydrogen"]).toEqual(["text", "image"]);
+    expect(resolveAntigravityEffortWireModel("gemini-4-hydrogen", "xhigh"))
+      .toEqual({ wireModelId: "gemini-4-hydrogen-xhigh" });
+    const { req, env } = await built("gemini-4-hydrogen", "xhigh");
+    expect(env.model).toBe("gemini-4-hydrogen-xhigh");
+    expect(req.headers["User-Agent"]).toBe(CLI_UA);
   });
 
   test("Claude 5.5 efforts ride their suffix wire ids on the IDE UA", async () => {
