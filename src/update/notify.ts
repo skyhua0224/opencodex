@@ -15,7 +15,7 @@ import {
   updateCommandStr,
   updateTag,
 } from "./index";
-import { forkReleaseNotesUrl as forkNotesUrl } from "./fork-release.mjs";
+import { forkReleaseNotesUrl as forkNotesUrl, resolveForkRelease } from "./fork-release.mjs";
 
 const VERSION_FILENAME = "version.json";
 export const REFRESH_INTERVAL_MS = 20 * 60 * 60 * 1000; // 20h, matching codex-rs
@@ -241,7 +241,7 @@ export function triggerBackgroundRefreshIfStale(channel: Channel, cache: Version
  * a failed fetch retries on the next start.
  */
 export async function refreshVersionCache(channel: Channel): Promise<void> {
-  const latest = latestVersion(channel);
+  const latest = resolveForkRelease(channel)?.version ?? latestVersion(channel);
   if (latest) writeFreshVersionCache(channel, latest);
 }
 

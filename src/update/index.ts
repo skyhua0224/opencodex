@@ -551,7 +551,7 @@ async function runUpdateWithSession(child: Extract<OrchestratedChildArgs, { ok: 
     process.exit(1);
   }
   const owner = ownerResult?.ok ? ownerResult.owner : undefined;
-  const latest = child?.version ?? latestVersion(tag, installer, owner);
+  const latest = child?.version ?? resolveForkRelease(tag)?.version ?? latestVersion(tag, installer, owner);
   if (latest && latest === current) {
     console.log(`Already on the latest ${tag} version (v${latest}).`);
     if (child) process.exitCode = 1;

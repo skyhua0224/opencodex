@@ -50,4 +50,13 @@ describe("npm update allows bun's postinstall (#8361)", () => {
       "https://github.com/skyhua0224/opencodex/releases/download/v2.100.2-skyhua.1/opencodex-2.100.2-skyhua.1.tgz",
     );
   });
+
+  test("update checks resolve the fork release before consulting the npm registry", () => {
+    const updateEntry = readFileSync(repoPath("src/update/index.ts"), "utf8");
+    const updateJob = readFileSync(repoPath("src/update/job.ts"), "utf8");
+    const notify = readFileSync(repoPath("src/update/notify.ts"), "utf8");
+    expect(updateEntry).toContain("resolveForkRelease(tag)?.version ?? latestVersion");
+    expect(updateJob).toContain("resolveForkRelease(channel)?.version ?? latestVersion(channel)");
+    expect(notify).toContain("resolveForkRelease(channel)?.version ?? latestVersion(channel)");
+  });
 });

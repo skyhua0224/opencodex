@@ -63,7 +63,7 @@ import type { UpdateMutationAuthorizer } from "./mutation-guard.mjs";
 import { spawnBindProbe, strictBindProbeScript } from "./bind-probe";
 import { withoutUpdateTeardownHandover, withUpdateTeardownHandover } from "./teardown-handover";
 import type { WorkerLaunchContext } from "./worker-launch";
-import { forkReleaseNotesUrl } from "./fork-release.mjs";
+import { forkReleaseNotesUrl, resolveForkRelease } from "./fork-release.mjs";
 import { debPackageOwning, debUpdateHint } from "./deb-ownership";
 
 // This fork ships its own releases; upstream's notes page describes a build this package is not.
@@ -128,7 +128,7 @@ const defaultCheckDeps: UpdateCheckDeps = {
   currentVersion,
   detectInstall,
   detectInstallOwnership,
-  latestVersion,
+  latestVersion: channel => resolveForkRelease(channel)?.version ?? latestVersion(channel),
   managedReleaseDirectory,
   miseUpdateCommand,
   debPackage: () => debPackageOwning(process.execPath),

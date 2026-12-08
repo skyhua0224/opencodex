@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { dirname } from "node:path";
 import { PassThrough } from "node:stream";
@@ -8,6 +8,20 @@ import { latestVersionAsync, pnpmOwner, REGISTRY_DEADLINE_MS, REGISTRY_OUTPUT_LI
 import type { VersionCache } from "../../src/update/notify";
 import { checkUpdatePackageIntegrity, latestVersion, resolveCurrentPnpmGlobalOwner, type Channel, type Installer } from "../../src/update/index";
 import { PNPM_READ_CWD, pnpmReadEnvironment } from "../../src/update/pnpm-read-policy.mjs";
+
+let previousUpdateSpec: string | undefined;
+
+beforeEach(() => {
+  previousUpdateSpec = process.env.OCX_UPDATE_SPEC;
+  // The production async lookup prefers this fork's GitHub release. These tests exercise
+  // the registry fallback and its child/output contracts, so opt out of that preflight.
+  process.env.OCX_UPDATE_SPEC = "test-registry-fallback";
+});
+
+afterEach(() => {
+  if (previousUpdateSpec === undefined) delete process.env.OCX_UPDATE_SPEC;
+  else process.env.OCX_UPDATE_SPEC = previousUpdateSpec;
+});
 
 function fixture(installer: Installer = "npm", disabled = false, lookupFn?: RefreshDeps["lookup"], managed = false) {
   let now = 1_700_000_000_000;
