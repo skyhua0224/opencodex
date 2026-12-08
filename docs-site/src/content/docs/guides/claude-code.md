@@ -7,6 +7,9 @@ opencodex serves `POST /v1/messages` (plus `count_tokens`) alongside `/v1/respon
 Code can use every routed provider — OAuth logins, account pools, key failover and sidecars
 included — with zero extra auth work.
 
+When OpenRouter reports no endpoints for a configured or cached free model, Messages returns a
+retryable overload response. The model may become available again as endpoints change.
+
 On Devin routes (including SWE-2) reached through the Messages API, text and tool calls wait
 for the upstream turn to complete so its late reasoning signature can precede the answer. This prevents Claude Code's final
 result from becoming empty; reasoning and keepalive progress still flow during generation.
@@ -23,7 +26,7 @@ in the main adapter request path gets one budgeted standard-speed resend, and a
 new turn may incur that refused round trip again. Pro/Max subscription accounts need usage credits;
 Team/Enterprise accounts need organization enablement, and API keys need provisioned
 research-preview access. See
-[Anthropic Fast configuration](/reference/configuration/providers/#anthropic-fast-anthropic-speed)
+[Anthropic Fast configuration](/reference/configuration/providers/#anthropic-fast-anthropic-speed). Renamed API-key providers at `https://api.anthropic.com` (including the `/v1` base path) use the same switch and Fast model list as `anthropic-apikey`.
 for the exact model and recovery scope.
 
 ## Claude OAuth client-version errors
@@ -74,6 +77,22 @@ inspect this backup location and reconcile newer edits before restoring. Windows
 filesystem behavior must be verified separately; a local test is not cross-platform proof.
 Verify the resolved provider/model in request logs: selecting a tier is not proof of the
 actual model served. This is especially useful for external classifiers requesting Sonnet.
+
+## Weekly subscription reserve
+
+To reserve weekly Claude subscription quota for interactive work, enable
+[`subscriptionReserve`](/reference/configuration/#claude-subscription-reserve) and configure a
+routed destination. Set `x-ocx-priority: background` in your client or wrapper on individual
+`/v1/messages` requests you want to divert when quota is high. An unmarked request is interactive,
+including Haiku turns, subagents, and short requests without tools.
+
+The proxy learns weekly utilization from passthrough replies for the same subscription credential
+and upstream. It only steers requests that would otherwise use that passthrough. Requests carrying
+a message thread keep their original upstream. Observations expire
+after 30 minutes or when the weekly window resets, whichever comes first, and are cleared on restart.
+Requests already routed through proxy-managed credentials use their normal routing. The alternate
+provider receives marked requests selected for diversion under its own normal routing and billing
+policy.
 
 ## Claude OAuth account pool (experimental)
 
@@ -209,10 +228,10 @@ ocx claude
 | `ANTHROPIC_BASE_URL` | `http://127.0.0.1:<port>` |
 | `ANTHROPIC_AUTH_TOKEN` | Only when the proxy requires an API key — otherwise it is NOT set, so your claude.ai login (subscription + connectors) stays active |
 | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` | `1` (native `/model` picker discovery) |
-| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | Auto-context compaction threshold (default `829800`); only injected when auto-context is enabled |
+| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | Auto-context compaction threshold (default `829800`); when smaller catalog windows need per-model limits, routed `ocx claude` uses session-only `--settings` instead |
 | `ANTHROPIC_MODEL` | `claudeCode.model` (optional) |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel` (optional; legacy `ANTHROPIC_SMALL_FAST_MODEL` too) |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`; on a subscription launch an unset slot gets the native `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` / `claude-fable-5-1[1m]`, so `--model opus`, `sonnet` and `fable` keep their 1M context |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`. On a local subscription launch with `nativePassthrough` enabled and 1M accounting (the default), an unset slot that qualifies for automatic marking gets the native `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]`. Fable gets `claude-fable-5-2[1m]` with Claude Code 2.1.290 or newer, and `claude-fable-5-1[1m]` when the version is older or unknown. Setting `claudeCode.contextAccounting` to `200k` disables automatic `[1m]` marking and leaves unset slots empty. |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | The `/model` label for a tier slot that OpenCodex sets to a routed alias, such as `gpt-6.1-sol (native)` for `ocx-claude-native--gpt-6.1-sol`. Without it, Claude Code labels that row with the alias. The alias stays the selected model id. When system env is on, the launchd environment and the shell hook get the same slot and label pair. A slot or label you set yourself is left alone |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | `1` when `alwaysEnableEffort` is on (conditional) |
 | `ENABLE_TOOL_SEARCH` | `claudeCode.toolSearch` when set (conditional; not injected by default, so Claude Code's own default applies — see [MCP tool schemas fill the context](#troubleshooting)) |
@@ -226,6 +245,17 @@ silently disabled a healthy claude.ai subscription in favour of API billing. `oc
 ignores Anthropic credentials that only a project dotenv introduced. A value you exported in
 your shell still wins, in every auth mode. To use an API key deliberately, export it
 (`export ANTHROPIC_API_KEY=...`) rather than leaving it in a project file.
+
+The same holds for every other variable a project dotenv introduces, such as a `PORT` or a
+database URL kept for the project's own tooling. Claude Code launched directly never loads a
+project dotenv, so `ocx claude` keeps those values out of both the routed and the native
+session; OpenCodex can still read them for its own config interpolation. Export a variable in
+your shell when the agent session should see it. For per-project Claude Code settings, use the `env` block in the project's
+`.claude/settings.json`, which Claude Code applies itself.
+The filtering relies on the variable-name list the published `ocx` launcher hands to the
+Bun runtime. A direct `bun src/cli/index.ts` launch, or an environment too large to list (on
+Windows, close to the 32,767-character environment block limit), leaves project dotenv values
+in place, and `OCX_*` names are never filtered.
 
 ### Native fallback when Claude routing is off
 
@@ -266,6 +296,12 @@ decides at each launch:
 | A Claude login (`~/.claude.json` OAuth account, `.credentials.json`, the macOS keychain, or an exported `ANTHROPIC_API_KEY`) | Leaves the token unset, so your subscription and connectors keep working |
 | No Claude auth at all | Injects a placeholder token, so Claude Code stops asking you to log in and routes through the proxy |
 | It cannot tell (unreadable keychain, corrupt file) | Assumes subscription and prints a warning — it never moves a paying subscriber onto the proxy on a failed read |
+
+A locked macOS keychain counts as "cannot tell". opencodex waits up to 1.5 seconds for the
+keychain to answer, never cancels the unlock prompt, and a running proxy does not ask the keychain
+again for 60 seconds after a lookup times out, so dashboard refreshes do not stack prompts. Each
+new `ocx claude` process asks once on its own. With `authMode` set to proxy or subscription, the
+keychain is not asked at all.
 
 This is recomputed every launch, not remembered, so logging in or out is picked up on the
 next `ocx claude` with nothing to reconfigure.
@@ -378,6 +414,8 @@ entries, is kept.
 
 Claude Desktop first-party routes its Code tab and subagents through OpenCodex. The standalone Claude Code CLI has a separate first-party switch. Both clients read the same `~/.claude/settings.json` proxy and CA settings: if only one switch is on, the other client still transits the local proxy, where TLS terminates, but its Messages requests relay to Anthropic unchanged. Other Anthropic paths relay unchanged and unrelated hosts remain blind tunnels. With the CLI switch on, the standalone `claude` also lists routed models in `/model`; see [Model picker in the CLI](#model-picker-in-the-cli).
 
+Remote Control WebSocket connections to the Anthropic API are relayed through the intercept. If Remote Control remains unavailable, check Claude Code's [Remote Control requirements](https://code.claude.com/docs/en/remote-control#requirements): settings such as `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` can disable its feature checks independently of OpenCodex routing.
+
 :::note[Windows system proxy (Clash, v2rayN, corporate proxies)]
 When picker intent is off at OpenCodex startup, its Windows relay stays unbound. Turning picker
 mode on later starts it within the running service; OpenCodex does not need a restart.
@@ -418,7 +456,7 @@ hub, so `ocx claude desktop apply` there uses the gateway profile.
 
 ### Picker mode: opencodex models in the first-party Code-tab picker
 
-Picker mode is part of first-party mode. On macOS and Windows it is on by default when first-party is selected,
+Picker mode is part of first-party mode. On macOS, Windows and Linux it is on by default when first-party is selected,
 unless `claudeCode.intercept.picker: false` is set. It changes the first-party Desktop Code-tab picker
 so it lists available opencodex models by name. The first time it is enabled, macOS may ask you to
 trust a local certificate authority in the login keychain, and Windows may ask you to trust it in the current-user Root store. That authority is constrained to `claude.ai`
@@ -438,9 +476,14 @@ until cleanup succeeds; `ocx claude desktop picker status` reports that state. m
 ask you to unlock the keychain or approve an application's access to stored credentials. These native
 access prompts can still occur on restart or upgrade. On Windows, explicit `on` or `trust` may show a confirmation to add the root.
 
-Picker mode remains unsupported on Linux: OpenCodex starts no picker CA, credential-store
-or proxy work there. The main Claude intercept remains available with ownership, symlink, file-permission
-and Windows ACL checks protecting its local CA files.
+On Linux, explicit picker activation uses `certutil` to trust the constrained picker CA
+in Chromium’s user NSS database. Chromium uses an existing `~/.pki/nssdb` first, then
+`${XDG_DATA_HOME:-$HOME/.local/share}/pki/nssdb`. OpenCodex remembers the database used to install
+the CA. If that database is unavailable or removal cannot be confirmed, OpenCodex keeps the
+removal pending and retries at the next start.
+For older removal records, OpenCodex saves the NSS database identity before deleting the CA so
+it can verify removal there on retry. If cleanup reports that the original NSS database is
+unknown, restart OpenCodex with the `XDG_DATA_HOME` that was set when you installed the certificate.
 
 Picker mode allows up to 64 KiB of headers on incoming requests and ordinary HTTP
 responses, preserving browser session cookies. Larger upstream response headers return
@@ -513,6 +556,14 @@ The UI distinguishes uncertainty about whether settings still point at its proxy
   process reaches OpenCodex directly and the proxy simply sees no traffic from it.
 - Claude Code honours `HTTPS_PROXY`/`NODE_EXTRA_CA_CERTS` as documented for corporate proxies;
   a CLI release that stops doing so would stop routing, not break login.
+
+#### Preview before turning it on, and Claude homes
+
+When you turn the dashboard switch on, OpenCodex first lists the keys it would add or change in the default home's `settings.json` (for example `env.HTTPS_PROXY`, `env.NODE_EXTRA_CA_CERTS`, `env.NO_PROXY`) and waits for you to confirm. Values are never shown, and the preview writes nothing; cancelling, or a preview that fails, leaves the switch off and sends no change. The switch can still refuse afterwards while it starts the intercept or prepares its certificate and token. Scripts can read the same preview from `GET /api/claude-code/first-party/preview?enabled=true`.
+
+The switch only ever writes the default Claude home (`CLAUDE_CONFIG_DIR`, else `~/.claude`). If you keep other Claude homes, list them under `claudeCode.extraConfigDirs` (for example `ocx config set claudeCode.extraConfigDirs '["~/.claude-work"]' --json`) and the Claude Code page and **Connect → Client connections** show where each one routes. OpenCodex only reads those homes and never searches the disk for others.
+
+**Client connections** on the Connect overview shows, for Codex, Claude Code (per home) and Claude Desktop, where the client is wanted to go, where its files point now, who owns them, why the two differ, and which keys switching it back would change.
 
 #### Model picker in the CLI
 
@@ -639,8 +690,20 @@ dedicated proxy admission header is valid. This also means the
 
 The one change to the body is tool-call ids. A `tool_use.id` or `tool_result.tool_use_id` that Anthropic would reject (characters outside `a-zA-Z0-9_-`, or longer than 64), such as one a routed model minted earlier in the session, is rewritten to a conforming id with its call/result pairing kept. Conforming ids are sent unchanged, and an empty id is answered with a local 400.
 
-Disable with `claudeCode.nativePassthrough: false`; point elsewhere with
-`claudeCode.anthropicBaseUrl`.
+Disable with `claudeCode.nativePassthrough: false`, `ocx claude config set --native-passthrough off`,
+or the **Native Claude passthrough** switch under the Claude account pool in Providers → Anthropic
+Claude → Accounts; point elsewhere
+with `claudeCode.anthropicBaseUrl`. Claude picker and Desktop ingress aliases resolve before
+`modelMap`. A `modelMap` entry keyed by a raw model ID routes to its cross-provider target in either
+state. With passthrough off, an unmapped raw Claude model ID proceeds to the router. The router first
+checks for routing policy aliases, then combo aliases. If neither matches, it checks, in order,
+an enabled provider whose `defaultModel` is that ID, an enabled `anthropic` or `anthropic-*`
+provider, a provider whose model list includes the ID, a provider-model alias, and finally the
+default provider. When the route is an Anthropic OAuth provider, the Anthropic accounts stored in OpenCodex serve the request; a second
+stored account adds 429 failover, and the proactive
+[Claude OAuth account pool](#claude-oauth-account-pool-experimental) applies once `anthropicAccountPool.enabled` is on. Routing follows
+the setting from the next request; relaunch Claude Code sessions that are already running so their
+model slots and context windows match.
 
 **Rate limits on passthrough.** A passthrough request uses the credential the caller sent, so it is
 subject to that login's limits. When the login answers 429, OpenCodex returns the 429 with its
@@ -808,8 +871,35 @@ default) fixes that:
    **and** at least the configured auto-compact threshold. Discovery and Desktop picker rows do not follow
    that threshold: they use the fixed 829,800-token floor (a genuine 1M for Claude models on an
    Anthropic route).
-2. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (default `829800`, range `100000`–`1000000`) is injected so
-   the conversation auto-summarizes at that point.
+2. The default compact window is `829800` (range `100000`–`1000000`). When the live catalog
+   includes smaller windows, `ocx claude` passes session-only `--settings`: the default stays
+   unchanged and each smaller model selector gets 95% of its known window, provided that value
+   is within the client's supported range. Switching with `/model` selects the corresponding
+   compact window. No Claude Code settings file is written. With no eligible smaller window,
+   the launcher retains the existing `CLAUDE_CODE_AUTO_COMPACT_WINDOW` injection.
+   Generated keys are limited to gateway-discovered model IDs and the launcher's model slots.
+   The launcher uses the existing environment variable if the generated JSON exceeds 4,000
+   characters on Windows or 32,000 elsewhere. On Windows it also falls back if the escaped
+   arguments together exceed 7,000 characters, leaving room for the command shim and shell wrapper.
+
+Generated JSON uses Claude Code's command-line settings scope, above local, project, and user
+files and below managed settings. Passing `--settings <file>` or `--autocompact` skips the
+generated JSON. The launcher forwards explicit `--settings` arguments as supplied and leaves
+file handling to Claude Code.
+
+When either flag skips JSON generation, the launcher keeps the legacy
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` if auto-context supplies it. An explicitly exported value
+also skips generation and stays in the launch environment. Claude Code gives a usable
+value of this variable precedence over `--autocompact` and saved compact settings.
+To use the compact policy from a file, set `claudeCode.autoContext` to `false` to stop automatic
+injection, unset any exported `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, and pass `--settings <file>`.
+See [Claude Code's auto-compact precedence](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window).
+
+Generated per-model settings apply to routed `ocx claude` sessions. The launcher skips them and keeps the original arguments and launch environment if any argument
+exactly matches a Remote Control command or alias (`remote-control`, `rc`, `bridge`, `remote`, or `sync`),
+including option values and arguments after `--`.
+The `--remote-control` session option still supports generated settings. The `modelUsage.contextWindow`
+accounting field can differ from the working compact window shown by `/context`.
 
 Three config states:
 
@@ -880,8 +970,10 @@ slot then gets the native id Claude Code resolves that alias to, with the `[1m]`
 behind a gateway Claude Code accounts an unmarked id at 200k. An `anthropic` row capped below 1M or
 a `claudeCode.modelMap` entry keeps its id unmarked, and Haiku is never filled or marked. When the
 launch uses proxy auth or `nativePassthrough` is off, the router decides, and only a routed row's
-window counts. System env and the shell file leave unset slots empty, since their values also reach
-launches that go through a hub.
+window counts. System env, the shell file, and the dashboard's manual environment block export
+Fable only when its slot is configured. When the slot is unset, `ocx claude` chooses the automatic
+Fable fill using the CLI on its own PATH. The manual block leaves Fable selection to the Claude Code
+installation in the shell where you paste it.
 
 When both `tierModels.haiku` and `smallFastModel` are absent, OpenCodex leaves both helper variables unset; Claude Code then chooses its native helper model (currently Sonnet), which may incur native-provider charges.
 
@@ -1041,15 +1133,15 @@ The proxy translates every Anthropic Messages API request into the Codex Respons
 
 | Messages input | Responses output |
 | --- | --- |
-| Top-level `system` | `instructions` (text blocks joined with `\n\n`) |
-| `messages[].role: "system"` | Also folded into `instructions` |
+| Top-level `system` | `instructions` (text blocks joined with `\n\n`). For GPT-6.2 Sol and Astra via Codex login, sent as the first `developer` message so it can be cached. |
+| `messages[].role: "system"` | Translated to `developer` messages at their original positions. |
 | User text / image | `input_text` / `input_image` (base64 → data URL) |
 | Assistant text | `output_text` |
 | Assistant `tool_use` | `function_call` (`input` → JSON-stringified `arguments`) |
 | User `tool_result` | `function_call_output` (`is_error` → `[tool error]` prefix) |
 | `tool_reference` in a tool result | Text `Tool loaded: <tool_name>` in the paired result by default. The [append-only opt-in](#preserve-cache-prefixes-when-client-tools-load) may place a currently declared deferred function at its successful client discovery result on an eligible final Responses route; a reference alone never grants a tool or enables server-side search |
 | `thinking` / `redacted_thinking` replay | `reasoning` items with bounded `ocxr1` envelopes for signatures and redacted payloads |
-| Function tools | `{type: "function"}` (`web_search*` → `{type: "web_search"}`). On a route to `api.anthropic.com`, the typed `web_search_*` and `web_fetch_*` declarations are also sent to Anthropic as declared and run server-side, unless the web-search sidecar supplies `web_search` itself. A search or fetch with a matching call and complete input comes back to the client as its `server_tool_use` block and its `web_search_tool_result` or `web_fetch_tool_result`, verbatim. Orphan results are dropped without synthesizing a call, while the surrounding text is preserved. When the client sends a complete pair back in its history, the next `api.anthropic.com` request carries it in place only if the following block uniquely identifies its original turn. Repeated anchors, unmatched or duplicate call/result ids, malformed call input, or a result appearing before its call drop the exchange. Call input must be an object with a nonempty search query or fetch URL string; other destinations never see the exchange Hosted search with `allowed_domains`, `blocked_domains` or `user_location` is omitted on translated Responses/Chat routes; forcing omitted search returns 400. Valid `defer_loading` function definitions remain callable as ordinary functions. See [translation limits](#search-restrictions-and-deferred-tools-on-translated-routes). |
+| Function tools | `{type: "function"}` (`web_search*` → `{type: "web_search"}`). On a route to `api.anthropic.com`, the typed `web_search_*` and `web_fetch_*` declarations are also sent to Anthropic as declared and run server-side, unless the web-search sidecar supplies `web_search` itself. A search or fetch with a matching call and complete input comes back to the client as its `server_tool_use` block and its `web_search_tool_result` or `web_fetch_tool_result`, verbatim. Orphan results are dropped without synthesizing a call, while the surrounding text is preserved. When the client sends a complete pair back in its history, the next `api.anthropic.com` request carries it in place only if the following block uniquely identifies its original turn. Repeated anchors, unmatched or duplicate call/result ids, malformed call input, or a result appearing before its call drop the exchange. Call input must be an object with a nonempty search query or fetch URL string; other destinations never see the exchange. The typed `advisor_*` declaration follows [its own destination rules](#anthropics-advisor-tool-on-translated-routes). Hosted search with `allowed_domains`, `blocked_domains` or `user_location` is omitted on translated Responses/Chat routes; forcing omitted search returns 400. Valid `defer_loading` function definitions remain callable as ordinary functions. See [translation limits](#search-restrictions-and-deferred-tools-on-translated-routes). |
 | `tool_choice` | `auto`→`auto`, `none`→`none`, `any`→`required`, named function→`{type:"function",name}`, hosted WebSearch/web_search→`{type:"web_search"}` |
 | `max_tokens` | `max_output_tokens` |
 | `stop_sequences` | `stop` |
@@ -1078,6 +1170,59 @@ translated combo routes. This eager-loading degradation does not itself cause co
 rejection. Enforce mode still rejects unsupported top-level deferral, schema-less deferred tools,
 server-executed discovery and unsupported discovery history. Eligible direct Responses routes
 can use the [append-only opt-in](#preserve-cache-prefixes-when-client-tools-load).
+
+### Anthropic's Advisor tool on translated routes
+
+Recent Claude Code builds declare Anthropic's Advisor server tool (`advisor_20260301`) with the
+`advisor-tool-2026-03-01` beta. Anthropic runs the advisor model server-side inside the same
+request and returns a `server_tool_use` block named `advisor` followed by an
+`advisor_tool_result`. On the translated path OpenCodex handles it this way:
+
+- A destination whose selected adapter is `anthropic` on first-party `https://api.anthropic.com` receives the
+  declaration as sent and the beta header. An Anthropic-compatible gateway receives them only when
+  its provider sets [`forwardAdvisorTool: true`](/reference/configuration/providers/), because a
+  gateway without the Advisor would reject every Claude Code request that declares it.
+  `forwardAdvisorTool: false` turns it off for first-party Anthropic too. This uses the model's
+  selected wire, including after a key or account replacement.
+- When the tool is optional, GPT, Gemini and gateways without the opt-in drop the declaration
+  and run the turn without hosted advice. Explicit selections require a compatible destination.
+- When the OpenCodex [Advisor](/reference/configuration/advisor/) is active for a turn, its own
+  `advisor` tool owns the name and the declared tool is not forwarded. The request log records
+  the protocol reason `advisor-tool-shadowed-by-proxy-advisor`.
+- A declaration whose `model` the caller's API key scope does not admit is not forwarded, and the
+  request log records `advisor-tool-outside-model-scope`. The managed native Messages lane
+  refuses such a request instead.
+- If the request's captured policy has an applicable root, identity or provider-pool token spend
+  ceiling for the current send's selected target, the hosted Advisor declaration, completed history
+  and beta are withheld from that send onward. When the tool is optional, the main turn continues.
+  On directly routed requests the log records `advisor-tool-withheld-by-spend-policy`.
+  Completed search or fetch exchanges beside the Advisor history remain available to destinations
+  that already permit them.
+  If `tool_choice` explicitly names the hosted declaration, OpenCodex refuses the capped target
+  before sending. A combo or routing profile can try a compatible candidate. If none can serve the
+  selection, OpenCodex returns HTTP 400 before streaming, or a terminal error during streaming.
+  This uses the policy captured for that request, including
+  its selected account and pool; later configuration changes do not alter that policy. A retry on
+  a replacement key or account checks the same policy before building its request. Once withheld,
+  the hosted Advisor stays withheld for the rest of the turn. Earlier sends on an unlimited
+  account are unaffected. Requests
+  without an applicable ceiling keep the forwarding rules above.
+- The `server_tool_use` and `advisor_tool_result` blocks reach Claude Code unchanged, with their
+  `srvtoolu_` ids, for streaming and non-streaming requests. That covers the plaintext
+  `advisor_result`, the encrypted `advisor_redacted_result` and `advisor_tool_result_error`.
+  OpenCodex does not read, rewrite or log the encrypted content.
+- When Claude Code sends a completed exchange back in its history, the next request to a
+  destination that receives the declaration carries it in place, with the beta. The call input
+  must be an empty object and the result one of the three documented variants; anything else is
+  dropped, as it is for every other destination.
+- An Advisor call still pending when Anthropic ends the response with `pause_turn`, or with
+  `tool_use` for a client tool, is not surfaced or resumed. The next request still carries the
+  declaration and the beta, so the model can consult again.
+- When the OpenCodex Advisor owns the name for a turn, Claude Code's earlier Advisor exchanges are
+  also withheld for every request of that turn, so the prompt does not change partway through it.
+- OpenCodex does not independently account for the hosted advisor model's tokens in its usage log,
+  key spend or the usage Claude Code receives. This is why token ceilings withhold that optional
+  tool. When it is forwarded without a ceiling, check Anthropic's console for the advisor cost.
 
 ### Unicode-property patterns in tool schemas
 
@@ -1131,7 +1276,7 @@ on the schema to reject a malformed argument.
 **Error taxonomy:** 400 `invalid_request_error`, 401 `authentication_error`,
 402 `billing_error`, 403 `permission_error`, 404 `not_found_error`, 409 `conflict_error`,
 413 `request_too_large`, 429 `rate_limit_error`, 504 `timeout_error`, 529 `overloaded_error`,
-other 5xx `api_error`. `Retry-After` is sent as whole seconds (an HTTP date becomes the remaining seconds), capped at eight days.
+other 5xx `api_error`. `Retry-After` is sent as whole seconds (an HTTP date becomes the remaining seconds, carrying a month-end `23:59:60` leap second into the following UTC day), capped at eight days.
 
 ## Prompt caching and token usage
 
@@ -1209,6 +1354,10 @@ fields; `null` resets context/blocklist/compact-window values.
 
 ## Troubleshooting
 
+**Claude Code says Anthropic requires account verification** — Open the
+[Anthropic Verification Portal](https://portal.anthropic.com/verify) and sign in to the affected account.
+OpenCodex keeps the HTTP 403 and records `account_verification_required` in its request logs for this notice.
+
 ### Windows Desktop apply reports `client_lifecycle_lock_failed`
 
 Update OpenCodex if Desktop apply stalls while many old lock files are present. Lifecycle acquisition
@@ -1239,7 +1388,9 @@ set (automatic with `ocx claude`). Run `ocx claude` to refresh the gateway model
 
 **200k context ceiling despite big model** — Select the `[1m]` variant in the picker, or enable
 auto-context (on by default). If the picker shows no `[1m]` row, the model's effective catalog context
-window may be below the fixed 829,800-token floor.
+window may be below the fixed 829,800-token floor. If `ocx claude` reports a timeout loading model
+context information, it skips automatic `[1m]` marking for that launch. The warning does not mean
+that the provider reduced the model's context limit.
 
 **High token count from skill loads** — The bundled `claude-api` skill (~136k tokens) auto-loads
 on Claude model mentions. This is normal for native passthrough; on routed models, opencodex stubs
@@ -1393,6 +1544,10 @@ returns to the catalog and the cached prefix is lost once. Absent, empty or unli
 sends exactly the same request bytes as before. This does not guarantee cache hits either. Claude
 Code receives a wrapper call's arguments when the call completes; that is how every tool call on a
 translated Chat route arrives, so the option changes nothing there.
+
+An `allowed_callers` list other than exactly `["direct"]` on any tool preserves the original
+catalog, and the Chat route rejects the request before sending it upstream because it cannot
+carry that restriction. Tools with no caller list or only `["direct"]` remain eligible.
 
 #### Claude models behind a gateway that also serves GPT
 

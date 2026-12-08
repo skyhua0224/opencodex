@@ -55,6 +55,17 @@ window, including retained lower soft budgets. Native capacity remains defined b
 
 The first-party DeepSeek catalog retains `deepseek-v4-pro`: its retirement plan was withdrawn, and the official models endpoint still advertises it. `src/codex/catalog/parsing.ts` does not exclude that first-party row; third-party exclusions remain provider-specific. `src/providers/registry/entries-core.ts` restores its text-only capability, context window, reasoning controls and inbound-scoped Responses route while retaining Flash as the default. Evidence: [official service continuation notice](https://api-docs.deepseek.com/updates/), checked 2026-10-23.
 
+## OpenCode Go discovery
+
+OpenCode Go’s models response uses nested input modalities and a singular `limit`
+object. `src/codex/catalog/model-hints.ts` reduces supported raster image MIME
+types in the nested input list to Codex’s `image` enum. It does not infer a
+capability from output formats or override already recognized input evidence.
+The exact `opencode-go` provider reads `limit.context` and `limit.output`
+only after already recognized model fields. The normal config projection
+continues to honor lower limits. Covered by
+`tests/codex-integration/catalog-opencode-go-model-input.test.ts`.
+
 ## Published context ladders
 
 A lane may publish a selectable window ladder instead of one number. The Grok CLI subscription
@@ -79,3 +90,5 @@ near-limit generation test for every model or account. The [official API model t
 also lists 500k context tokens for 4.5, 4.6 and 4.7 (checked 2026-10-26), independently of subscription entitlement.
 No equivalent 4.5/4.6 boundary probe is recorded here. Effort and Fast/Flex policy projection remain
 independent of context parsing; xAI rows retain `supportsFlexTier: false` unless explicitly eligible.
+
+The ACP model selector supplies an exact per-model reasoning ladder and selected level. Provider-wide seeds do not widen it. Model-specific settings and custom rows can narrow it. A retained Codex row keeps its exact ladder across rebuilds.

@@ -16,7 +16,7 @@ import { clientFacingModelLabel } from "../../lib/error-destination";
  * No `./` sibling import on purpose: `core-options.ts` names this module's types, so an edge back
  * into the owner graph would close a cycle.
  */
-import type { OcxConfig } from "../../types";
+import type { OcxComboSpeedTier, OcxConfig } from "../../types";
 import type { RouteResult } from "../../router";
 import type { AdmissionModelScope } from "../admission-model-scope";
 import type { AdmissionLease } from "../../lib/admission";
@@ -35,6 +35,10 @@ import {
 } from "../request-log";
 import { captureRouteStaticPolicy, routeConcreteModel } from "../../router";
 import { comboDefaultEffort, concreteComboRequestBody, getCombo, type JevDecision } from "../../combos";
+import { comboAdvertisesEffortUnion } from "../../combos/capability-policy";
+import { comboStripsReasoningControls, stripUnsupportedReasoningControls } from "../../combos/request";
+import { comboBlocksSpeedTier } from "../../combos/speed";
+import { clampComboCallerEffort } from "../../combos/request-capability";
 import { supportedLadderFor } from "../effort-policy";
 import { applyDroidReasoningDefault } from "../droid-reasoning-default";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
@@ -96,6 +100,7 @@ export interface NativeComboChildRun {
   attemptHandle: InferenceAttempt;
   sendBudget: RequestExecutionBudget;
   comboDispatchPermit?: SingleUseDispatchPermit;
+  comboSpeedTiers?: readonly OcxComboSpeedTier[];
   turnAdmissionLease?: AdmissionLease;
   onFirstOutput: () => void;
   /** Reports to the combo's child callbacks; it never writes the parent's final row itself. */
@@ -124,6 +129,7 @@ export interface NativeComboChildPlan {
   route: RouteResult;
   body: Rec;
   sendBudget: RequestExecutionBudget;
+  comboSpeedTiers?: readonly OcxComboSpeedTier[];
 }
 
 export interface ComboProtocolLanes {
@@ -142,6 +148,7 @@ export interface ComboProtocolLanes {
     targetSendBudget: TransientSendBudget | undefined,
     initialDecision: Pick<JevDecision, "effort"> | undefined,
     decisionOwnsEffort: boolean,
+    comboSpeedTiers?: readonly OcxComboSpeedTier[],
   ): NativeComboChildPlan | undefined;
 }
 
@@ -287,7 +294,7 @@ export function createComboProtocolLanes(input: {
         400, unrepresentableMessage(features), "invalid_request_error", "unsupported_feature",
       ), inbound);
     },
-    nativeChild: (target, targetRoute, targetSendBudget, initialDecision, decisionOwnsEffort) => {
+    nativeChild: (target, targetRoute, targetSendBudget, initialDecision, decisionOwnsEffort, comboSpeedTiers) => {
       // Without the request's execution budget a native child could not share its sends, so it
       // keeps the bridge rather than opening a tracker of its own.
       if (!isRequestExecutionBudget(targetSendBudget)) return undefined;
@@ -295,7 +302,12 @@ export function createComboProtocolLanes(input: {
       if (!nativeEligible(target, route)) return undefined;
       const body = envelope.freshBody();
       body.model = selector(target);
-      if (inbound === "messages") return initialDecision ? undefined : { route, body, sendBudget: targetSendBudget };
+      if (inbound === "messages") {
+        if (initialDecision) return undefined;
+        const callerTier = typeof body.service_tier === "string" ? body.service_tier : undefined;
+        if (comboBlocksSpeedTier(comboSpeedTiers, undefined, callerTier)) delete body.service_tier;
+        return { route, body, sendBudget: targetSendBudget };
+      }
       applyDroidReasoningDefault(body, droidDefaultEffort, {
         provider: targetRoute.provider,
         modelId: targetRoute.modelId,
@@ -318,7 +330,7 @@ export function createComboProtocolLanes(input: {
         if (initialDecision.effort === null) delete body.reasoning_effort;
         else body.reasoning_effort = initialDecision.effort;
       } else applyComboEffort(body, config, comboId, target, targetRoute);
-      return { route, body, sendBudget: targetSendBudget };
+      return { route, body, sendBudget: targetSendBudget, comboSpeedTiers };
     },
   };
 }
@@ -339,6 +351,11 @@ function applyComboEffort(
 ): void {
   const combo = getCombo(config, comboId);
   if (!combo) return;
+  const ladder = supportedLadderFor({ provider: targetRoute.provider, modelId: targetRoute.modelId });
+  if (comboStripsReasoningControls(ladder, combo.reasoningEffortMode)) {
+    stripUnsupportedReasoningControls(body);
+    return;
+  }
   // Same precedence as the Chat inbound parser (`resolveReasoningEffort`): a string
   // `reasoning_effort` first, a string nested `reasoning.effort` second. A non-string top-level
   // value (an explicit null) is no caller effort, so the nested one still decides.
@@ -355,7 +372,7 @@ function applyComboEffort(
     callerEffort !== undefined || hadEffort ? { reasoning: { effort: callerEffort } } : {},
     target,
     comboDefaultEffort(config, comboId),
-    supportedLadderFor({ provider: targetRoute.provider, modelId: targetRoute.modelId }),
+    ladder,
     combo.reasoningEffortMode,
     combo.defaultEffortMode,
   );
@@ -366,6 +383,9 @@ function applyComboEffort(
   }
   const effort = (reasoning as { effort?: unknown }).effort;
   if (typeof effort === "string") body.reasoning_effort = effort;
+  if (comboAdvertisesEffortUnion(combo.capabilityPolicy, combo.reasoningEffortMode)) {
+    clampComboCallerEffort(body, ladder, target);
+  }
 }
 
 /** The combo's child callbacks, gated so a discarded attempt never reaches the parent. */
@@ -426,7 +446,8 @@ export async function dispatchNativeComboChild(input: {
     attempt,
     startedAt,
     seal: label => sealRequestAttemptIdentity(attempt, childLog.provider, childLog.providerAdapter ?? attempt.adapter, label),
-    finish: (status, usage) => finishRequestAttempt(attempt, status, Date.now() - startedAt, usage),
+    // A rotation inside the child seals the earlier account and moves the segment start forward.
+    finish: (status, usage) => finishRequestAttempt(attempt, status, Date.now() - (childLog.activeAttemptStartedAt ?? startedAt), usage),
   };
   const child = {
     route: plan.route,
@@ -435,6 +456,7 @@ export async function dispatchNativeComboChild(input: {
     attemptHandle,
     sendBudget: plan.sendBudget,
     comboDispatchPermit: input.comboDispatchPermit,
+    comboSpeedTiers: plan.comboSpeedTiers,
     ...(input.turnAdmissionLease ? { turnAdmissionLease: input.turnAdmissionLease } : {}),
     onFirstOutput: () => {
       outputSeen = true;

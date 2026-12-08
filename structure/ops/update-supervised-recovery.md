@@ -30,8 +30,13 @@ manager's job only when that plan still names the service.
 
 ## The unsupervised fallback
 
-When the manager cannot prove supervision, the lanes fall back to the existing detached direct
-start so the user is not left without a proxy. That outcome is never reported as full recovery:
+Before the Windows npm/pnpm launcher starts a detached fallback for a failed or unconfirmed service
+refresh, it probes the captured host and port. A live proxy, a foreign HTTP service or an
+indeterminate answer returns `unsettled` without a detached start. After a direct start, the
+port in the runtime record must match the captured port and the captured endpoint must answer.
+
+When a detached fallback proceeds, the updater starts the proxy directly to restore connectivity.
+That outcome is never reported as full recovery:
 the updater prints an UNSUPERVISED warning that names the port and `ocx service repair`, and the
 update exits non-zero. Failed-update recovery of a managed install in `src/update/index.ts` asks
 the manager the same way before its direct fallback; that path already exits non-zero.
@@ -66,6 +71,8 @@ invokes on a later event. Synchronous updater/report callbacks run before their 
 The worker prepares its latest stored job snapshot, directory and serialized payload before
 the success-write adapter in `src/update/job.ts`; publishing `succeeded` without an authorizer
 refuses even when reached through an ordinary job-store helper.
+For a Windows npm or pnpm dashboard update, the Node launcher attaches a per-invocation marker to a checked pre-update stop refusal. The marker carries only a recognized `serviceStopReason` from its own failed `ocx stop --json` child. The worker renders fixed guidance for a matching marker and keeps raw stop and installer output out of the job record.
+The package updater requests the [Windows process snapshot allowance](windows-checked-stop.md#part-a-and-part-b) only for its own pre-replacement stop.
 The adapter carries the same synchronous gate through the atomic writer's
 `validateBeforeRename` hook, after temp preparation and before every native rename attempt,
 including Windows retries. Runtime PID termination similarly authorizes each actual signal:
@@ -103,9 +110,14 @@ is a home failure and an actually started unsupervised fallback remains a failur
 `src/update/job-pinned-start.ts` performs pinned-start I/O and checks after log setup, just
 before spawning. Its caller passes the same latched authorizer.
 `src/update/job-windows-restart.ts` receives that same authorizer at all worker call
-sites. It rechecks service permission after backend observation, before each backend
-stop and after the blocking stop or its catch path before wrapper termination. Path
-setup precedes a final service check at the scoped scheduler-wrapper killer.
+sites. It checks service permission after backend observation and before the backend stop.
+WinSW keeps its stop; Task Scheduler runs Part A of the checked Windows stop
+(`guardedStopWindowsChecked`, [Windows checked service stop](windows-checked-stop.md)), whose
+authorizer is the service mutation gate at entry and again before every bound-wrapper
+terminate. A refusal, or any outcome other than stopped or absent, returns false, and each of
+the three call sites in `src/update/job.ts` then fails the restart before reclaim or a start;
+the one in front of the synchronous pinned-start preparation runs before it so its outcome can
+abort.
 
 The Node launcher, Bun updater and dashboard worker use the same transition policy in
 `src/update/service-home-policy.mjs`. Their direct recovery helpers reacquire the ownership
@@ -186,6 +198,21 @@ when that runtime's own stop/update is permitted and succeeds, not to every cros
 
 ## The dashboard update worker
 
+### Managed source release checks
+
+The dashboard and `ocx system update check` use `GET /api/update/check`. For source
+installs, `src/update/managed-release.ts` requires an operator-provided `OCX_MANAGED_RELEASE=1`.
+The plain Node launcher in `bin/ocx.mjs` captures it in the proof-bound context before
+Bun loads project dotenv. `src/cli/launcher-context.ts` requires that context for managed
+release mode and removes the marker from `process.env` before dispatch.
+The scheduler uses the read-only npm lookup on demand. A successful check reports
+`managed_release` without a command.
+A failed lookup reports `latest_unavailable` so the caller can retry. Unmarked source
+checkouts retain their `git pull` guidance. The check in `src/update/job.ts` keeps every
+source install ineligible for dashboard jobs.
+
+### Worker lifecycle
+
 `src/update/service-home-authority.ts` distinguishes matching service homes, a known foreign
 registration, unknown evidence and confirmed absence. It combines service-state resolution with
 the unattended native ownership inspector and the lifecycle SQLite-home comparison; physical
@@ -212,7 +239,7 @@ restart refusal, including after a transient re-match; void-returning preparatio
 The manager helper checks independently after lease release, immediately before contacting the
 manager, and returns distinct `refused` for foreign or unknown homes; callers cannot treat this as
 an ordinary failed restart. `src/update/job-windows-restart.ts` owns scoped Windows
-wrapper cleanup under the same latched service guard. Pinned direct recovery receives global service-stop authority only for a matching
+service stops under the same latched service guard. Pinned direct recovery receives global service-stop authority only for a matching
 managed home; foreground recovery does not acquire that authority.
 The preparation callback tests the current `serviceAllowed` after preparation's fresh mutation
 gate: a matching registration disappearing still allows foreground PID/port cleanup, while

@@ -1,5 +1,6 @@
 import { configuredAnthropicInstance, isAnthropicOAuthInstance } from "../providers/anthropic-instance";
-import { parseQuotaFailureCode, type QuotaFailureCode, type ProviderQuota, type AccountQuotaMode } from "../providers/quota-types";
+import { parseQuotaFailureCode, parseQuotaUnknownReason, type QuotaFailureCode, type QuotaUnknownReason, type ProviderQuota, type AccountQuotaMode } from "../providers/quota-types";
+import { parseWeeklyWindowConflicts, type WeeklyWindowConflict } from "../codex/quota-window-conflict";
 /**
  * Data-access layer for `ocx account` (issue #180) — live-proxy HTTP client and
  * per-family account readers. Kept separate from account.ts (command handlers)
@@ -42,6 +43,7 @@ export interface AccountRow {
   /** Explicit paid-credit consent, reported only when supplied by the Codex API. */
   creditsAfterLimit?: boolean;
   needsReauthReason?: "verify_account";
+  needsReauthCause?: "tos_violation";
   autoSelectable?: boolean;
   skipReason?: "paused" | "needs_reauth" | "suspended" | "cooldown" | "quota_exhausted";
   selectionExcludedReason?: "plan_excluded";
@@ -57,6 +59,12 @@ export interface AccountRow {
   quotaRefresh?: CodexQuotaRefreshOutcome;
   quotaUnavailable?: boolean;
   quotaFailure?: QuotaFailureCode;
+  /** Live weekly windows a Codex pool account reported in contradiction (#8574). */
+  weeklyQuotaConflicts?: WeeklyWindowConflict[];
+  /** Why the balance is unknown (#8397); reasons this CLI does not know are dropped. */
+  quotaUnknownReason?: QuotaUnknownReason;
+  /** When the server last read this balance, success or failure (epoch ms). */
+  quotaReadAt?: number;
   /**
    * Whether the pool is holding this account out of rotation.
    *
@@ -83,7 +91,11 @@ export interface StageLeaseClock {
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
 }
 
+import type { AntigravityRiskSeams } from "../oauth/antigravity-risk";
+
 export interface AccountDeps {
+  /** Test seams for the Google Antigravity acknowledgement (agent detection, prompt visibility). */
+  antigravityRisk?: AntigravityRiskSeams;
   /** Test injection: skip findLiveProxy and call the API at this base URL. */
   baseUrl?: string;
   fetchImpl?: typeof fetch;
@@ -350,6 +362,7 @@ interface CodexAccountDto {
   needsReauth?: boolean;
   selectionExcludedReason?: "plan_excluded";
   selectionExcludedPlan?: string;
+  weeklyQuotaConflicts?: unknown;
   health?: { reason?: string };
   healthLabel?: unknown;
   creditsAfterLimit?: unknown;
@@ -442,9 +455,15 @@ export async function fetchCodexRows(
     ...(includeQuota ? {
       quota: projectQuota(a.quota),
       quotaRefresh: projectCodexQuotaRefreshOutcome(a.quotaRefresh),
+      ...weeklyQuotaConflictsField(a.weeklyQuotaConflicts),
     } : {}),
   }));
   return { rows, activeId, autoSwitchThreshold, status: 200 };
+}
+
+function weeklyQuotaConflictsField(value: unknown): { weeklyQuotaConflicts?: WeeklyWindowConflict[] } {
+  const weeklyQuotaConflicts = parseWeeklyWindowConflicts(value);
+  return weeklyQuotaConflicts ? { weeklyQuotaConflicts } : {};
 }
 
 interface OAuthAccountDto {
@@ -459,6 +478,7 @@ interface OAuthAccountDto {
   pauseDetails?: import("../types/account-auto-pause").AccountPauseDetails;
   autoSwitchThresholdOverride?: number | null;
   needsReauthReason?: "verify_account";
+  needsReauthCause?: "tos_violation";
   autoSelectable?: boolean;
   skipReason?: unknown;
   /** Always sent by the management route; explicitly `null` when the tier is unknown. */
@@ -466,6 +486,7 @@ interface OAuthAccountDto {
   quota?: CodexQuotaDto | null;
   quotaUnavailable?: boolean;
   quotaFailure?: unknown;
+  quotaUnknownReason?: unknown;
 }
 
 function isKiroSkipReason(value: unknown): value is NonNullable<AccountRow["skipReason"]> {
@@ -504,6 +525,7 @@ async function fetchOAuthRows(
     ...(a.paused === true ? { paused: true, pauseDetails: accountPauseDetailsSchema.safeParse(a.pauseDetails).data } : {}),
     ...(isAnthropicOAuthInstance(name) && Object.hasOwn(a, "autoSwitchThresholdOverride") ? { autoSwitchThresholdOverride: a.autoSwitchThresholdOverride } : {}),
     ...(a.needsReauthReason === "verify_account" ? { needsReauthReason: a.needsReauthReason } : {}),
+    ...(a.needsReauthReason === "verify_account" && a.needsReauthCause === "tos_violation" ? { needsReauthCause: a.needsReauthCause } : {}),
     ...(name === "kiro" && typeof a.autoSelectable === "boolean"
       ? { autoSelectable: a.autoSelectable } : {}),
     ...(name === "kiro" && a.autoSelectable === false && isKiroSkipReason(a.skipReason)
@@ -516,6 +538,7 @@ async function fetchOAuthRows(
     ...(a.quotaUnavailable !== undefined ? { quotaUnavailable: a.quotaUnavailable } : {}),
     ...(a.quotaUnavailable === true && parseQuotaFailureCode(a.quotaFailure)
       ? { quotaFailure: parseQuotaFailureCode(a.quotaFailure) } : {}),
+    ...(parseQuotaUnknownReason(a.quotaUnknownReason) ? { quotaUnknownReason: parseQuotaUnknownReason(a.quotaUnknownReason) } : {}),
   }));
   return { rows, activeId, status: 200 };
 }

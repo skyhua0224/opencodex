@@ -9,10 +9,11 @@
  */
 import { resolveSubagentForceModel } from "../claude/subagent-model";
 import { spawn } from "node:child_process";
+import { withClaudeContextSettings } from "./claude-context-settings";
 import { loadConfig } from "../config";
 import { injectClaudeAgentDefs } from "../claude/agents-inject";
 import { CLAUDE_ALIAS_PREFIX_CURRENT, CLAUDE_ALIAS_PREFIX_CURRENT_V2, CLAUDE_ALIAS_PREFIX_V1, CLAUDE_ALIAS_PREFIX_V2 } from "../claude/alias";
-import { claudeTierDisplayName, claudeToolSearchEnv, effectiveModelEnv, isClaudeTierLabelSlot, resolveAutoContext } from "../claude/context-windows";
+import { claudeTierDisplayName, claudeToolSearchEnv, effectiveModelEnv, isClaudeTierLabelSlot, probeClaudeCodeVersionForTierFill, resolveAutoContext } from "../claude/context-windows";
 import { claudeConfigDir, fetchGatewayModels, writeGatewayModelCache } from "../claude/gateway-cache";
 import { commandInvocation } from "../lib/win-exec";
 import { isProxyAdmissionSecret } from "../server/auth-cors";
@@ -20,7 +21,7 @@ import { findLiveProxy } from "../server/proxy-liveness";
 import type { OcxConfig } from "../types";
 import { configuredAdminToken } from "../lib/admin-secrets";
 import { localAdmissionToken, localInferenceDestination, localLoopbackInferencePorts, localManagementOrigin } from "../lib/local-destinations";
-import { PROXY_MARKER, ownAdmissionTokens, defaultAuthDetectDeps, detectClaudeAuth, type AuthDetectDeps } from "../claude/auth-detect";
+import { PROXY_MARKER, ownAdmissionTokens, defaultAuthDetectDeps, detectClaudeAuth, resolveClaudeKeychainPresence, type AuthDetectDeps } from "../claude/auth-detect";
 import { resolveClaudeAuthMode } from "../claude/auth-mode";
 import { withProcessRuntimeProvenance } from "../lib/bun-runtime";
 import { selfLaunchArgv } from "../lib/self-launch-argv";
@@ -37,6 +38,17 @@ import { desktopProfileWireAlias, legacyDesktopProfileWireAlias } from "../claud
 import { inspectDesktopFirstParty } from "../claude/desktop-first-party";
 import { isClaudeInterceptProxyUrl, type ClaudeInterceptSettingsState } from "../claude/intercept/settings";
 import { withoutSiblingMarker } from "../codex/sibling-start";
+import { withoutSupervisorMarkers } from "../lib/supervisor-markers";
+
+/**
+ * The environment of the detached `ocx start` that `ocx claude` launches (the spawn adds the runtime
+ * provenance stamp): an ordinary owner. It carries OCX_SERVICE=1 but no service manager's marker, so a
+ * manager-launched process is told apart from it; a client runtime cannot tell it from a service registered before
+ * the marker existed, and its restart is refused as legacy-flag (src/client/runtime-restart.ts, #8545).
+ */
+export function claudeProxyStartEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return withoutSupervisorMarkers(withoutSiblingMarker({ ...base, OCX_SERVICE: "1" }));
+}
 
 export interface ClaudeLaunchEnv {
   [key: string]: string | undefined;
@@ -52,16 +64,36 @@ export interface ClaudeRoutingTarget {
  * launch base so detection and the spawned process can never disagree (audit R3-3).
  */
 export type ClaudeEnvDeps = {
+  claudeCodeVersion?: string | null;
   forceAvailable?: readonly string[];
   forceAvailableSelectors?: readonly string[];
   authDetect?: Omit<Partial<AuthDetectDeps>, "env" | "ownTokens">;
   /** Test seam; production uses the authenticated Node-launcher context. */
   preBunAnthropicSlots?: readonly AnthropicParentEnvSlot[] | null;
+  /** Test seam; production uses the authenticated Node-launcher context. */
+  projectDotenvEnv?: Readonly<Record<string, string>> | null;
   /** Explicit unsafe opt-in from a root `--dangerously-skip-permissions` launch. */
   allowRootSkipPermissions?: boolean;
   ownedInterceptSettings?: ClaudeInterceptSettingsState;
   warn?: (line: string) => void;
 };
+
+/**
+ * Drop variables Bun loaded from the working directory's `.env`, `.env.local` or
+ * `.env.<NODE_ENV>` before they reach Claude Code. opencodex reads them for config
+ * interpolation, but launching `claude` directly never sees them, and a repo's
+ * DATABASE_URL or PORT in the agent's environment overrides the project's own
+ * test settings. A value opencodex changed since startup is its own and is kept.
+ */
+function deleteProjectDotenvEnv(env: ClaudeLaunchEnv, deps: ClaudeEnvDeps): void {
+  const dotenv = deps.projectDotenvEnv === undefined
+    ? trustedNodeLauncherContext()?.projectDotenvEnv ?? null
+    : deps.projectDotenvEnv;
+  if (!dotenv) return;
+  for (const [name, value] of Object.entries(dotenv)) {
+    if (env[name] === value) delete env[name];
+  }
+}
 
 function deleteUntrustedAnthropicSlots(env: ClaudeLaunchEnv, deps: ClaudeEnvDeps): void {
   const explicitSlots = deps.preBunAnthropicSlots;
@@ -187,6 +219,7 @@ export function buildClaudeEnv(
   // Every port this proxy answers on at 127.0.0.1, so a base URL naming any of them is ours.
   const ownLocalPorts = port === null ? [] : localLoopbackInferencePorts(config, port);
   const env: ClaudeLaunchEnv = { ...base };
+  deleteProjectDotenvEnv(env, deps);
   // Step 1 — strip OUR OWN dummy from the inherited environment before anything reads
   // or writes the token slot. setDefault below preserves any non-empty value, so a
   // stale marker left in place would suppress the admission key and then be removed,
@@ -412,8 +445,8 @@ export function buildClaudeEnv(
   // legacy maxContextTokens pair above is set (resolveAutoContext handles that).
   // A user-exported value drives the marking predicate too (audit 021 #2) so the
   // [1m] marker and the compaction threshold can never separate.
-  const userAutoCompact = typeof base.CLAUDE_CODE_AUTO_COMPACT_WINDOW === "string" && base.CLAUDE_CODE_AUTO_COMPACT_WINDOW !== ""
-    ? base.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+  const userAutoCompact = typeof env.CLAUDE_CODE_AUTO_COMPACT_WINDOW === "string" && env.CLAUDE_CODE_AUTO_COMPACT_WINDOW !== ""
+    ? env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
     : undefined;
   const auto = resolveAutoContext(config.claudeCode, userAutoCompact);
   if (auto.enabled) {
@@ -422,7 +455,7 @@ export function buildClaudeEnv(
   // Model slots (devlog 260712 B2): default + four tier defaults + legacy small-fast,
   // with automatic [1m] context-variant marking when the slot's target model has an
   // authoritative >=1M window (Claude Code then accounts 1M, compaction preserved).
-  for (const [name, value] of Object.entries(effectiveModelEnv(config.claudeCode, contextWindows, auto))) {
+  for (const [name, value] of Object.entries(effectiveModelEnv(config.claudeCode, contextWindows, auto, deps.claudeCodeVersion))) {
     // A tier slot this launch wrote gets its picker label too (#6926). A slot the user exported
     // stays unlabelled, and a `<slot>_NAME` the user exported wins.
     if (setDefault(name, value) && isClaudeTierLabelSlot(name)) setDefault(`${name}_NAME`, claudeTierDisplayName(value));
@@ -452,7 +485,7 @@ export async function fetchClaudeCodeState(config: OcxConfig, port: number, time
     const headers = new Headers();
     const token = configuredAdminToken();
     if (token) headers.set("x-opencodex-api-key", token);
-    const res = await fetch(`${localManagementOrigin(config, port)}/api/claude-code`, {
+    const res = await fetch(`${localManagementOrigin(config, port)}/api/claude-code?view=launch`, {
       headers,
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -463,8 +496,11 @@ export async function fetchClaudeCodeState(config: OcxConfig, port: number, time
       ...(Array.isArray(body.forceAvailable) ? { forceAvailable: body.forceAvailable.filter(value => typeof value === "string") } : {}),
       ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
     };
-  } catch {
-    console.error("⚠ 모델 컨텍스트 정보를 불러오지 못했습니다 — 1M 자동 표시는 이번 실행에서 생략됩니다.");
+  } catch (error) {
+    const message = error instanceof Error && error.name === "TimeoutError"
+      ? `Timed out after ${timeoutMs} ms while loading model context information`
+      : "Could not load model context information";
+    console.error(`⚠ ${message}. Automatic [1m] marking is skipped for this launch.`);
     return { contextWindows: {} };
   }
 }
@@ -532,7 +568,7 @@ export async function ensureProxyForClaude(deps: ClaudeProxyEnsureDeps = {}): Pr
     stdio: "ignore",
     windowsHide: true,
     // An ordinary owner: a stray sibling marker would otherwise mark it before any probe.
-    env: withProcessRuntimeProvenance(withoutSiblingMarker({ ...process.env, OCX_SERVICE: "1" })),
+    env: withProcessRuntimeProvenance(claudeProxyStartEnv()),
   });
   child.unref();
   const deadline = Date.now() + 8_000;
@@ -680,6 +716,7 @@ export function buildNativeClaudeEnv(
   deps: ClaudeEnvDeps = {},
 ): ClaudeLaunchEnv {
   const env: ClaudeLaunchEnv = { ...base };
+  deleteProjectDotenvEnv(env, deps);
   const owned = deps.ownedInterceptSettings;
   // A CA-only stale entry does not override an inherited proxy.
   if ((owned?.kind === "applied" || owned?.kind === "stale") && isClaudeInterceptProxyUrl(owned.env.HTTPS_PROXY)) {
@@ -863,10 +900,16 @@ export async function cmdClaude(args: string[]): Promise<number> {
     contextWindows = liveState.contextWindows;
     forceAvailable = liveState.forceAvailable ?? [];
   }
-  const gateway = await fetchGatewayModels(route, { admissionConfig: config });
+  const [gateway, claudeCodeVersion, keychainPresence] = await Promise.all([
+    fetchGatewayModels(route, { admissionConfig: config }),
+    probeClaudeCodeVersionForTierFill(config.claudeCode, contextWindows),
+    resolveClaudeKeychainPresence(config.claudeCode?.authMode),
+  ]);
   const forceAvailableSelectors = typeof route === "number" ? undefined : gateway?.models.map(model => model.id) ?? [];
   const allowRootSkipPermissions = shouldAllowRootSkipPermissions(args);
-  const env = buildClaudeEnv(config, route, process.env, contextWindows, { allowRootSkipPermissions, forceAvailable, forceAvailableSelectors });
+  const env = buildClaudeEnv(config, route, process.env, contextWindows, {
+    allowRootSkipPermissions, forceAvailable, forceAvailableSelectors, claudeCodeVersion, authDetect: { keychainProbe: () => keychainPresence },
+  });
   if (allowRootSkipPermissions) {
     console.error(rootSkipPermissionsNotice(env));
   }
@@ -901,7 +944,10 @@ export async function cmdClaude(args: string[]): Promise<number> {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`⚠ Claude agent definitions could not be synced: ${message}`);
   }
-  return spawnClaude(args, env);
+  const launch = withClaudeContextSettings(args, env, config, contextWindows, process.env, {
+    selectors: gateway?.models.map(model => model.id) ?? [],
+  });
+  return spawnClaude(launch.args, launch.env);
 }
 
 async function launchNativeClaude(config: OcxConfig, args: string[], notice: string): Promise<number> {

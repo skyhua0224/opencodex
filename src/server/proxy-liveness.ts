@@ -12,8 +12,12 @@
 import { loadConfig } from "../config";
 import { isLoopbackHostname, isWildcardHostname } from "../codex/loopback-target";
 import { normalizeBindHostname } from "./bind-host";
-import { isOcxCommandLine, readAlivePid, readProcessCommandLine, readRuntimePort, verifyPidIdentity } from "../config/process-state";
+import {
+  hasPublishedOwnershipRecords, isOcxCommandLine, readAlivePid, readProcessCommandLine, readRuntimePort,
+  runtimeOwnerScope, sameRuntimeOwnerScope, sameRuntimePidSpace, verifyPidIdentity, type RuntimeOwnerScope,
+} from "../config/process-state";
 import { createServer, isIP } from "node:net";
+import { networkInterfaces } from "node:os";
 import { loopbackFamilyAvailability } from "../lib/loopback-family";
 import {
   LOCAL_ATTESTATION_CHALLENGE_HEADER,
@@ -21,7 +25,8 @@ import {
   createLocalAttestationChallenge,
   verifyLocalAttestationProof,
 } from "../lib/local-management-attestation";
-import { directLocalHttpFetch } from "./direct-local-http";
+import { directLocalHttpFetch, isConnectPhaseTimeout } from "./direct-local-http";
+import { recordedPidIsForeign, type PidEvidenceIo } from "./recorded-pid-identity";
 
 export interface HealthzIdentity {
   service?: unknown;
@@ -57,22 +62,25 @@ export type EndpointLiveness = "live" | "dead" | "unknown";
  */
 const BIND_PROOF_TIMEOUT_MS = 1_500;
 
-export function canBindAddress(hostname: string, port: number, timeoutMs = BIND_PROOF_TIMEOUT_MS): Promise<boolean> {
-  if (!Number.isInteger(port) || port <= 0 || port > 65_535) return Promise.resolve(false);
+export function canBindAddress(hostname: string, port: number, timeoutMs = BIND_PROOF_TIMEOUT_MS, signal?: AbortSignal): Promise<boolean> {
+  if (!Number.isInteger(port) || port <= 0 || port > 65_535 || timeoutMs <= 0 || signal?.aborted) return Promise.resolve(false);
   return new Promise<boolean>(resolve => {
-    const server = createServer();
+    const server = createServer(socket => socket.destroy());
     let settled = false;
     const finish = (bound: boolean): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { server.close(); } catch { /* never bound */ }
+      signal?.removeEventListener("abort", onAbort);
+      try { server.close(); } catch { bound = false; }
       resolve(bound);
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
+    const onAbort = () => finish(false);
+    signal?.addEventListener("abort", onAbort, { once: true });
     server.once("error", () => finish(false));
     server.once("listening", () => finish(true));
-    try { server.listen({ host: hostname, port, exclusive: true }); } catch { finish(false); }
+    try { server.listen({ host: hostname, port, exclusive: true, ipv6Only: hostname === "::" }); } catch { finish(false); }
   });
 }
 
@@ -86,14 +94,21 @@ export interface LivenessIo {
   verifyPidFn?: (candidatePid: number) => number | null;
   /** Fresh command-line evidence: undefined/empty is unreadable, never confirmed foreign. */
   readCommandLineFn?: typeof readProcessCommandLine;
+  /**
+   * Readers for the positive evidence that a recorded PID names a different process now
+   * ({@link recordedPidIsForeign}); `readCommandLineFn` above supplies its command-line read.
+   */
+  pidEvidence?: Partial<PidEvidenceIo>;
   loopbackAvailabilityFn?: typeof loopbackFamilyAvailability;
   /**
    * Test seam for the bind proof (see `canBindAddress`): whether `hostname:port` can be bound by
    * this process right now, which proves no process owns that address. `hostname` is the raw
    * socket address (IPv6 unbracketed) and `timeoutMs` the remaining discovery budget.
    */
-  bindProofFn?: (hostname: string, port: number, timeoutMs: number) => Promise<boolean>;
-  readRuntimeFn?: (pid?: number) => { pid?: number; port: number; hostname?: string } | null;
+  bindProofFn?: (hostname: string, port: number, timeoutMs: number, signal?: AbortSignal) => Promise<boolean>;
+  readRuntimeFn?: (pid?: number) => { pid?: number; port: number; hostname?: string; ownerScope?: unknown; startTime?: unknown } | null;
+  /** This process, as the self-record proof in {@link observeProxyLiveness} needs it (#8552). */
+  ownProcessFn?: () => OwnProcess;
   configFn?: () => { port?: number; hostname?: string };
   timeoutMs?: number;
   /**
@@ -111,6 +126,11 @@ export interface LivenessIo {
    */
   deadlineAt?: number;
   nowFn?: () => number;
+  signal?: AbortSignal;
+  /** Enable the Windows-only loopback bind proof for startup ownership discovery. */
+  windowsLoopbackBindProof?: boolean;
+  /** Test seam for the Windows bind policy. */
+  platform?: NodeJS.Platform;
   /**
    * Also accept a proxy whose `/healthz` is fenced by the package-tree guard (#5496).
    *
@@ -180,9 +200,10 @@ export const SERVICE_STOP_LIVENESS: Pick<LivenessIo, "timeoutMs" | "attempts"> =
  * when the failure mode is a duplicate instance, so the start path borrows the numbers
  * the stop path already uses for the mirror-image decision.
  */
-export const START_OWNERSHIP_LIVENESS: Pick<LivenessIo, "timeoutMs" | "attempts"> = {
+export const START_OWNERSHIP_LIVENESS: Pick<LivenessIo, "timeoutMs" | "attempts" | "windowsLoopbackBindProof"> = {
   timeoutMs: probeCeilingMs(OWNERSHIP_PROBE_FLOOR_MS, probeTimeoutOverrideMs),
   attempts: 3,
+  windowsLoopbackBindProof: true,
 };
 
 type LivenessFetch = (
@@ -387,47 +408,115 @@ export function isConnectionRefused(error: unknown): boolean {
   return visit(error, 0);
 }
 
+/**
+ * A connect the host refused to start (Windows filtering can deny `::1` outright) says no more
+ * about a listener than a connect timeout does, so it qualifies for the same Windows bind proof.
+ */
+function isConnectAccessDenied(error: unknown): boolean {
+  const record = error as { code?: unknown; syscall?: unknown } | null;
+  return record?.code === "EACCES" && record.syscall === "connect";
+}
+
 export async function classifyHealthz(
   url: string,
   fetchFn: LivenessFetch,
   timeoutMs: number,
 ): Promise<EndpointLiveness> {
+  return (await classifyHealthzDetailed(url, fetchFn, timeoutMs)).verdict;
+}
+
+/** {@link classifyHealthz} plus whether an unknown verdict was a connect timeout (#8318) or connect EACCES (#9340). */
+async function classifyHealthzDetailed(
+  url: string,
+  fetchFn: LivenessFetch,
+  timeoutMs: number,
+): Promise<{ verdict: EndpointLiveness; connectTimeout: boolean; connectAccessDenied: boolean }> {
+  const answer = (verdict: EndpointLiveness, connectTimeout = false, connectAccessDenied = false) =>
+    ({ verdict, connectTimeout, connectAccessDenied });
   try {
     const response = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs) });
-    if (response.status !== 200) return "unknown";
+    if (response.status !== 200) return answer("unknown");
     const body = (await response.json().catch(() => undefined)) as HealthzIdentity | null | undefined;
-    if (body === undefined) return "unknown";
-    return isOpencodexHealthz(body) ? "live" : "dead";
+    if (body === undefined) return answer("unknown");
+    return answer(isOpencodexHealthz(body) ? "live" : "dead");
   } catch (error) {
-    return isConnectionRefused(error) ? "dead" : "unknown";
+    return isConnectionRefused(error)
+      ? answer("dead")
+      : answer("unknown", isConnectPhaseTimeout(error), isConnectAccessDenied(error));
+  }
+}
+
+/** Whether `address` (unbracketed) is assigned to one of this machine's network interfaces. */
+export function isLocalInterfaceAddress(address: string): boolean {
+  const canonical = (value: string) => isIP(value) === 6 ? new URL(`http://[${value.split("%")[0]}]/`).hostname.slice(1, -1) : value;
+  const wanted = canonical(address);
+  try {
+    return Object.values(networkInterfaces()).some(entries =>
+      (entries ?? []).some(entry => canonical(entry.address) === wanted));
+  } catch {
+    return false;
   }
 }
 
 /**
  * Tri-state probe of one endpoint, the in-process counterpart of
- * `src/update/proxy-liveness-probe.mjs`. Only a connect-phase refusal or a clean 200 that is
- * not ours proves "dead"; a timeout, reset, non-200 or unreadable body leaves the question
- * open. Loopback endpoints are checked on both IPv4 and IPv6 because a listener may bind only
- * one family. Runs in-process because a compiled standalone binary cannot fork `execPath -e`.
+ * `src/update/proxy-liveness-probe.mjs`. A connect-phase refusal or a clean 200 that is not ours
+ * proves "dead"; a reset, non-200, unreadable body, or unproved timeout leaves the question open.
+ * Two narrow connect-phase bind proofs can also turn an otherwise-unknown probe "dead": (#8318) a
+ * connect-phase timeout on a specific non-loopback local-interface IP literal after an exclusive
+ * bind succeeds (`provenFreeByBind`), and (#9340) on Windows with `windowsLoopbackBindProof`
+ * enabled, a loopback connect-phase timeout or connect-phase `EACCES` after exclusive binds
+ * succeed on both the literal loopback address and the matching wildcard address
+ * (`proveWindowsLoopbackVacant`). Loopback endpoints are checked on both IPv4 and IPv6 because a
+ * listener may bind only one family. Runs in-process because a compiled standalone binary cannot
+ * fork `execPath -e`.
  */
 export async function probeEndpointLiveness(
   endpoint: { port: number; hostname?: string },
-  io: Pick<LivenessIo, "fetchFn" | "timeoutMs"> = {},
+  io: Pick<LivenessIo, "fetchFn" | "timeoutMs" | "bindProofFn" | "windowsLoopbackBindProof" | "platform" | "signal" | "nowFn" | "deadlineAt"> & {
+    /** Test seam for {@link isLocalInterfaceAddress}. */
+    localAddressFn?: (address: string) => boolean;
+  } = {},
 ): Promise<EndpointLiveness> {
   if (!Number.isFinite(endpoint.port) || endpoint.port <= 0 || endpoint.port > 65535) return "dead";
   const fetchFn = io.fetchFn ?? directLocalHttpFetch;
   const timeoutMs = io.timeoutMs ?? 1500;
   let sawUnknown = false;
   for (const hostname of loopbackProbeHosts(endpoint.hostname)) {
-    const result = await classifyHealthz(
+    const { verdict, connectTimeout, connectAccessDenied } = await classifyHealthzDetailed(
       `http://${hostname}:${endpoint.port}/healthz`,
       fetchFn,
       timeoutMs,
     );
-    if (result === "live") return "live";
-    if (result === "unknown") sawUnknown = true;
+    if (verdict === "live") return "live";
+    if (verdict === "unknown") {
+      const provenFree = (connectTimeout && await provenFreeByBind(hostname, endpoint.port, io))
+        || ((connectTimeout || connectAccessDenied) && await proveWindowsLoopbackVacant(hostname, endpoint.port, io) === true);
+      if (!provenFree) sawUnknown = true;
+    }
   }
   return sawUnknown ? "unknown" : "dead";
+}
+
+/**
+ * #8318: a connect to this machine's own non-loopback address (a Tailscale IP) with nothing
+ * listening can time out instead of being refused, which left `ocx resolve` unknown forever. Only
+ * a connect-phase timeout on a specific address of a local interface qualifies, and only an
+ * exclusive bind that succeeds (and is released at once) proves absence; EADDRINUSE or any other
+ * bind error keeps the verdict unknown. Loopback and wildcard binds are excluded from this
+ * single-address proof because a wildcard listener can share the port with a specific bind on some
+ * platforms (Windows loopback instead requires proveWindowsLoopbackVacant's literal-plus-wildcard
+ * exclusive bind check; non-Windows loopback and wildcard binds keep the refusal-only rule).
+ */
+async function provenFreeByBind(
+  probeHost: string,
+  port: number,
+  io: { bindProofFn?: LivenessIo["bindProofFn"]; localAddressFn?: (address: string) => boolean },
+): Promise<boolean> {
+  const address = probeHost.replace(/^\[(.*)\]$/, "$1");
+  if (isIP(address) === 0 || recoveryLoopbackFamily(address) !== null || isWildcardHostname(address)) return false;
+  if (!(io.localAddressFn ?? isLocalInterfaceAddress)(address)) return false;
+  return await (io.bindProofFn ?? canBindAddress)(address, port, BIND_PROOF_TIMEOUT_MS);
 }
 
 /** Identity-checked /healthz probe; null when unreachable, non-OK, or not our proxy. */
@@ -444,9 +533,12 @@ async function proxyIdentityAtObserved(
   port: number,
   opts: { hostname?: string; expectedPid?: number },
   io: LivenessIo,
-  observe?: (result: EndpointLiveness) => void,
+  observe?: (result: EndpointLiveness, onlyConnectTimeouts?: boolean) => void,
 ): ReturnType<typeof proxyIdentityAt> {
-  const negative = (result: "dead" | "unknown"): null => { observe?.(result); return null; };
+  const negative = (result: "dead" | "unknown", onlyConnectTimeouts = false): null => {
+    observe?.(result, onlyConnectTimeouts);
+    return null;
+  };
   const fetchFn = io.fetchFn ?? directLocalHttpFetch;
   const sleepFn = io.sleepFn ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)));
   const nowFn = io.nowFn ?? Date.now;
@@ -456,15 +548,17 @@ async function proxyIdentityAtObserved(
     ? 1
     : Math.max(1, Math.min(requestedAttempts, 5));
   let sawUnknown = false;
+  let sawOtherFailure = false;
 
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const remainingMs = io.deadlineAt === undefined ? baseTimeoutMs : io.deadlineAt - nowFn();
-    if (remainingMs <= 0) return negative("unknown");
+    if (remainingMs <= 0 || io.signal?.aborted) return negative("unknown");
     const timeoutMs = Math.min(baseTimeoutMs, remainingMs);
     try {
       const url = `http://${probeHostname(opts.hostname)}:${port}/healthz`;
+      const timeout = AbortSignal.timeout(timeoutMs);
       const res = await fetchFn(url, {
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: io.signal ? AbortSignal.any([io.signal, timeout]) : timeout,
       });
       if (!res.ok && io.acceptPackageTreeFenced && res.status === 503) {
         const fenced = (await res.json().catch(() => null)) as HealthzIdentity | null;
@@ -500,8 +594,12 @@ async function proxyIdentityAtObserved(
     } catch (error) {
       // Transport failure (timeout / refused) — retry while budget remains; a proxy that
       // has only just begun listening can miss a single short probe (#764).
-      if (!isConnectionRefused(error)) sawUnknown = true;
-      if (attempt >= attempts) return negative(sawUnknown ? "unknown" : "dead");
+      if (!isConnectionRefused(error)) {
+        sawUnknown = true;
+        if (!isConnectPhaseTimeout(error) && !isConnectAccessDenied(error)) sawOtherFailure = true;
+      }
+      if (io.signal?.aborted) return negative("unknown");
+      if (attempt >= attempts) return negative(sawUnknown ? "unknown" : "dead", sawUnknown && !sawOtherFailure);
       if (io.deadlineAt !== undefined && io.deadlineAt - nowFn() <= 0) return negative("unknown");
       await sleepFn(100);
     }
@@ -509,41 +607,146 @@ async function proxyIdentityAtObserved(
   return negative("unknown");
 }
 
+/** Startup identity and absence share one evidence history for this literal endpoint. */
+export async function observeStartupEndpoint(port: number, opts: { hostname: string; expectedPid?: number }, io: LivenessIo) {
+  let verdict: EndpointLiveness = "unknown";
+  let connectTimedOut = false;
+  const identity = await proxyIdentityAtObserved(port, opts, io, (result, onlyConnectTimeouts) => {
+    verdict = result;
+    connectTimedOut = onlyConnectTimeouts === true;
+  });
+  const bindProof = !identity && connectTimedOut ? await proveWindowsLoopbackVacant(opts.hostname, port, io) : undefined;
+  return { identity, verdict: bindProof ? "dead" as const : verdict, bindProof };
+}
+
+/** Undefined means the endpoint is outside the Windows loopback proof policy. */
+async function proveWindowsLoopbackVacant(hostname: string, port: number, io: LivenessIo): Promise<boolean | undefined> {
+  if (!io.windowsLoopbackBindProof || (io.platform ?? process.platform) !== "win32") return undefined;
+  const address = hostname.replace(/^\[(.*)\]$/, "$1");
+  const family = isIP(address);
+  if (!family || recoveryLoopbackFamily(address) !== family) return undefined;
+  const now = io.nowFn ?? Date.now;
+  const deadline = Math.min(io.deadlineAt ?? Infinity, now() + BIND_PROOF_TIMEOUT_MS);
+  const bind = io.bindProofFn ?? canBindAddress;
+  // Winsock can allow a specific exclusive bind beside an earlier nonexclusive wildcard
+  // listener under the same user. Require the exact bind and rule out that wildcard too.
+  for (const host of [address, family === 4 ? "0.0.0.0" : "::"]) {
+    const remaining = deadline - now();
+    if (remaining <= 0 || io.signal?.aborted) return false;
+    try { if (!await bind(host, port, remaining, io.signal)) return false; }
+    catch { return false; }
+  }
+  return now() < deadline && !io.signal?.aborted;
+}
+
 export type ProxyLivenessObservation =
   | { kind: "live"; live: LiveProxy }
-  | { kind: "absent" | "unknown"; live: null };
+  | { kind: "unknown"; live: null }
+  | { kind: "absent"; live: null; loopbackBindProven?: true };
+
+export interface OwnProcess {
+  pid: number;
+  /** {@link hasPublishedOwnershipRecords}: this process has written ownership records itself. */
+  publishedOwnership: boolean;
+  scope: RuntimeOwnerScope;
+}
+
+function currentOwnProcess(): OwnProcess {
+  return { pid: process.pid, publishedOwnership: hasPublishedOwnershipRecords(), scope: runtimeOwnerScope() };
+}
+
+export type ProxyLivenessUnknownReason = "endpoint-unverified" | "pid-probe-failed" | "pid-identity-unverified" | "probe-budget-exhausted";
 
 /** Recovery additionally covers both available loopback families and fresh PID identity. */
-export async function observeProxyLiveness(io: LivenessIo = {}): Promise<ProxyLivenessObservation> {
-  let alivePid: number | null = null, runtimePid: number | undefined, unknown = false;
+export async function observeProxyLiveness(
+  io: LivenessIo = {},
+  onUnknown?: (reason: ProxyLivenessUnknownReason) => void,
+): Promise<ProxyLivenessObservation> {
+  let alivePid: number | null = null, runtimePid: number | undefined, runtimeScope: unknown, runtimeStart: unknown, unknown = false;
+  let loopbackBindProven = false;
+  let reason: ProxyLivenessUnknownReason = "endpoint-unverified";
   const live = await discoverLiveProxy(io, {
     pid: pid => { alivePid = pid; },
-    runtimePid: pid => { runtimePid = pid; },
-    endpoint: result => { if (result === "unknown") unknown = true; },
+    runtimePid: (pid, ownerScope, startTime) => { runtimePid = pid; runtimeScope = ownerScope; runtimeStart = startTime; },
+    endpoint: (result, bindProven) => {
+      if (result === "unknown") unknown = true;
+      if (bindProven) loopbackBindProven = true;
+    },
   });
   if (live) return { kind: "live", live };
+  // #8552: in a container the proxy is PID 1 on every start, so the record the previous container
+  // left names this very process; signalling it succeeds and its command line is ocx. Such a
+  // record is stale only when this process never published ownership itself (so the writer was an
+  // earlier lifetime of the PID number) AND the runtime record's owner ran where this process runs
+  // (same host and boot, plus the same network namespace or container). That scope check keeps a
+  // RollingUpdate safe: the old pod is also PID 1 and its listener sits in another network
+  // namespace, which the endpoint probe cannot see. A record without a scope (an older version,
+  // which may still be serving during an upgrade) keeps the refusal.
+  const own = (io.ownProcessFn ?? currentOwnProcess)();
+  const ownEarlierLifetime = !own.publishedOwnership && runtimePid === own.pid && sameRuntimeOwnerScope(runtimeScope, own.scope);
+  // Evidence about the process now holding a number speaks about the recorded owner only where the
+  // record's PID was issued in this PID space (#9230); ocx.pid carries no scope at all.
+  const runtimeInPidSpace = sameRuntimePidSpace(runtimeScope, own.scope);
+  const remainingMs = () => (io.deadlineAt === undefined ? Infinity : io.deadlineAt - (io.nowFn ?? Date.now)());
   const candidates = new Set<number>();
   if (alivePid !== null) candidates.add(alivePid);
   if (runtimePid !== undefined && Number.isSafeInteger(runtimePid) && runtimePid > 0) candidates.add(runtimePid);
   for (const pid of candidates) {
     if (unknown) break;
-    if (io.deadlineAt !== undefined && (io.nowFn ?? Date.now)() >= io.deadlineAt) { unknown = true; break; }
+    if (io.deadlineAt !== undefined && (io.nowFn ?? Date.now)() >= io.deadlineAt) {
+      unknown = true;
+      reason = "probe-budget-exhausted";
+      break;
+    }
+    if (ownEarlierLifetime && pid === own.pid) continue;
+    let signalDenied = false;
     if (pid !== alivePid) {
       try { process.kill(pid, 0); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ESRCH") continue;
-        // Permission or an indeterminate probe is not proof that the process is dead.
-        unknown = true;
-        break;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ESRCH") continue;
+        // Permission or an indeterminate probe is not proof that the process is dead. EPERM means
+        // another user's process, which identity evidence can still settle when the record proves
+        // this PID space (#9230); any other failure, or EPERM without that proof, refuses.
+        if (code !== "EPERM" || !(pid === runtimePid && runtimeInPidSpace)) {
+          reason = "pid-probe-failed";
+          unknown = true;
+          break;
+        }
+        signalDenied = true;
       }
     }
-    // A failed verifier alone conflates foreign with unreadable. Only fresh positive
-    // evidence of a foreign command line releases a reused PID; never signal it.
-    const commandLine = (io.readCommandLineFn ?? readProcessCommandLine)(pid);
-    unknown = !commandLine?.trim() || isOcxCommandLine(commandLine);
-    if (io.deadlineAt !== undefined && (io.nowFn ?? Date.now)() >= io.deadlineAt) unknown = true;
+    // A failed verifier alone conflates foreign with unreadable. Only fresh positive evidence
+    // releases a reused PID; never signal it. In the record's own PID space that evidence also
+    // covers another creation identity and a foreign thread or kernel thread; anywhere else it
+    // is a readable foreign command line, as before.
+    let foreign: boolean;
+    if (pid === runtimePid && runtimeInPidSpace) {
+      foreign = await recordedPidIsForeign(pid, runtimeStart, {
+        ...io.pidEvidence,
+        ...(io.readCommandLineFn ? { readCommandLine: io.readCommandLineFn } : {}),
+      }, remainingMs);
+    } else {
+      const commandLine = (io.readCommandLineFn ?? readProcessCommandLine)(pid, remainingMs);
+      foreign = !!commandLine?.trim() && !isOcxCommandLine(commandLine);
+    }
+    if (!foreign) {
+      unknown = true;
+      reason = signalDenied ? "pid-probe-failed" : "pid-identity-unverified";
+    }
+    if (io.deadlineAt !== undefined && (io.nowFn ?? Date.now)() >= io.deadlineAt) {
+      unknown = true;
+      reason = "probe-budget-exhausted";
+    }
   }
-  if (io.deadlineAt !== undefined && (io.nowFn ?? Date.now)() >= io.deadlineAt) unknown = true;
-  return { kind: unknown ? "unknown" : "absent", live: null };
+  if (io.signal?.aborted || (io.deadlineAt !== undefined && (io.nowFn ?? Date.now)() >= io.deadlineAt)) {
+    unknown = true;
+    reason = "probe-budget-exhausted";
+  }
+  if (unknown) {
+    onUnknown?.(reason);
+    return { kind: "unknown", live: null };
+  }
+  return { kind: "absent", live: null, ...(loopbackBindProven ? { loopbackBindProven: true } : {}) };
 }
 
 /**
@@ -557,8 +760,8 @@ export async function findLiveProxy(io: LivenessIo = {}): Promise<LiveProxy | nu
 
 async function discoverLiveProxy(io: LivenessIo, observer?: {
   pid: (pid: number | null) => void;
-  runtimePid: (pid: number | undefined) => void;
-  endpoint: (result: EndpointLiveness) => void;
+  runtimePid: (pid: number | undefined, ownerScope: unknown, startTime: unknown) => void;
+  endpoint: (result: EndpointLiveness, loopbackBindProven?: boolean) => void;
 }): Promise<LiveProxy | null> {
   // Prefer the cheap alive-pid check: the Windows cmdline probe (WMIC/PowerShell) is too
   // expensive for waitForProxy's 150ms poll loop, and /healthz identity is the real trust gate.
@@ -570,7 +773,7 @@ async function discoverLiveProxy(io: LivenessIo, observer?: {
   const deadlineAt = io.deadlineAt;
   const probeIo: LivenessIo = io;
   const budgetExhausted = (): boolean =>
-    deadlineAt !== undefined && nowFn() >= deadlineAt;
+    io.signal?.aborted === true || (deadlineAt !== undefined && nowFn() >= deadlineAt);
   const expired = (): null => { observer?.endpoint("unknown"); return null; };
   // The proof stays inside the discovery deadline: it is skipped once the budget is spent, its
   // own timeout is capped by what remains, and a proof that finishes past the deadline is
@@ -578,11 +781,11 @@ async function discoverLiveProxy(io: LivenessIo, observer?: {
   // address, never the bracketed URL spelling `probeHostname` composes for IPv6.
   const bindProof = async (hostname: string, port: number): Promise<boolean> => {
     const remainingMs = deadlineAt === undefined ? BIND_PROOF_TIMEOUT_MS : Math.min(BIND_PROOF_TIMEOUT_MS, deadlineAt - nowFn());
-    if (remainingMs <= 0) return false;
+    if (remainingMs <= 0 || budgetExhausted()) return false;
     const socketHost = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
     // A hostname can resolve to different addresses for the probe and the bind.
     if (isIP(socketHost) === 0) return false;
-    const bound = await (io.bindProofFn ?? canBindAddress)(socketHost, port, remainingMs);
+    const bound = await (io.bindProofFn ?? canBindAddress)(socketHost, port, remainingMs, io.signal);
     return bound && !budgetExhausted();
   };
   const probe = async (port: number, opts: { hostname?: string; expectedPid?: number }) => {
@@ -606,7 +809,8 @@ async function discoverLiveProxy(io: LivenessIo, observer?: {
     const hosts = recoveryProbeHosts(hostname).filter(host =>
       (io.loopbackAvailabilityFn ?? loopbackFamilyAvailability)(host) !== "unavailable");
     const identities = await Promise.all(hosts.map(async hostname => {
-      const identity = await proxyIdentityAtObserved(port, { ...opts, hostname }, probeIo, observer.endpoint);
+      const { identity, verdict, bindProof } = await observeStartupEndpoint(port, { ...opts, hostname }, probeIo);
+      if (!identity) observer.endpoint(verdict, bindProof);
       return identity ? { ...identity, hostname: bindHostname, probeHostname: hostname } : null;
     }));
     return identities.find(identity => identity !== null) ?? null;
@@ -659,7 +863,7 @@ async function discoverLiveProxy(io: LivenessIo, observer?: {
   // sibling command, manual deletion). The runtime record still says where it listens —
   // identity-probe it so ensure/update/stop see the live proxy instead of shadowing it.
   const record = readRuntimeFn();
-  observer?.runtimePid(record?.pid);
+  observer?.runtimePid(record?.pid, record?.ownerScope, record?.startTime);
   if (record?.port && record.port !== probedPort) {
     if (budgetExhausted()) return expired();
     const expectedPid = typeof record.pid === "number" ? record.pid : undefined;
@@ -715,7 +919,7 @@ function recoveryLoopbackFamily(hostname: string): 4 | 6 | null {
   return /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(canonical) ? 4 : null;
 }
 
-function recoveryProbeHosts(hostname: string): string[] {
+export function recoveryProbeHosts(hostname: string): string[] {
   if (isWildcardHostname(hostname)) return ["127.0.0.1", "[::1]"];
   const family = recoveryLoopbackFamily(hostname);
   if (family) return [probeHostname(hostname), family === 6 ? "127.0.0.1" : "[::1]"];

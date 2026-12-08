@@ -47,7 +47,10 @@ async function turn(parsed: OcxParsedRequest, passes: AdapterEvent[][]) {
       events = passes[iteration++]!;
       return { url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" };
     },
-    fetchResponse: async () => new Response("wire"),
+    fetchResponse: async (_req, ctx) => {
+      ctx?.onPhysicalSend?.({ ordinal: 1 });
+      return new Response("wire");
+    },
     async *parseStream() { yield* events; },
   };
   const response = await runWithWebSearch({
@@ -166,6 +169,34 @@ test("a cell inside a parallel client batch never splits it: its result follows 
   const parsed = parseRequest(body([{ role: "user", content: "go" }, call("A"), cell("ws_mid"), call("B"), output("A"), output("B"),
     { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }]));
   expect(callOrder(parsed.context.messages)).toEqual(["user", "assistant[A,ws_mid,B]", "result:A", "result:B", "result:ws_mid", "assistant[text]"]);
+});
+
+test("shell, computer and patch calls keep a search cell inside the same batch", () => {
+  for (const [callType, outputType] of [
+    ["shell_call", "shell_call_output"],
+    ["computer_call", "computer_call_output"],
+    ["apply_patch_call", "apply_patch_call_output"],
+  ] as const) {
+    const rewritten = rewriteReplayedWebSearchCells([
+      { type: callType, call_id: "A" },
+      cell("ws_mid"),
+      { type: callType, call_id: "B" },
+      { type: outputType, call_id: "A", output: "A" },
+      { type: outputType, call_id: "B", output: "B" },
+    ]);
+    const labels = rewritten?.items.map(item => {
+      const row = item as { type?: string; call_id?: string };
+      return String(row.type) + ":" + (row.call_id ?? "");
+    });
+    expect(labels).toEqual([
+      callType + ":A",
+      "function_call:ws_mid",
+      callType + ":B",
+      outputType + ":A",
+      outputType + ":B",
+      "function_call_output:ws_mid",
+    ]);
+  }
 });
 
 test("two cells after one reasoning item stay in one assistant turn with that reasoning", () => {

@@ -171,6 +171,8 @@ export async function deliverClientEncodedResponse(input: ClientEncodedDelivery)
         recordBufferedDelivery: false,
         // The client never receives this body, and its Chat/Messages wire has no envelope field.
         omitHiddenReasoningEnvelope: true,
+        // Keep the client's raw text: completion fingerprints compare it with what the client resends.
+        escapeMemoryCitationTags: false,
       });
     } catch {
       return undefined;
@@ -228,7 +230,8 @@ export async function deliverClientEncodedResponse(input: ClientEncodedDelivery)
     hooks,
   };
   const encoded = encoder.protocol === "chat"
-    ? encodeChatCompletionSse(events, { ...encodeOptions, failureVerdictSink, proxyErrorContext: logCtx, get localUpstream() { return input.localUpstream; } })
+    ? encodeChatCompletionSse(events, { ...encodeOptions, failureVerdictSink, proxyErrorContext: logCtx, includeUsage: encoder.includeUsage === true,
+      get localUpstream() { return input.localUpstream; } })
     : encodeAnthropicMessageSse(events, {
       ...encodeOptions,
       failureVerdictSink: encoder.stream ? undefined : messagesFailureVerdictSink,

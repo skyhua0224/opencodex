@@ -49,6 +49,7 @@
  * every OTHER call an upstream emits: the bridge removes only the web_search call it executes.
  */
 import { nextSseBlock, sseDataPayload } from "../server/sse-payload-rewrite";
+import { CLIENT_EXECUTED_CALL_TYPE_SET } from "../responses/client-tool-items";
 import { toolChoiceToolPredicate } from "../types";
 import type {
   OcxConfig,
@@ -76,6 +77,7 @@ import {
 } from "./sidecar-providers";
 import { providerDestinationConfigError } from "../lib/destination-policy";
 import { redactSecretString } from "../lib/redact";
+import { ExplicitBodyStallError } from "../lib/response-body-inactivity";
 import { rememberBridgeSearchReplay } from "../responses/bridge-search-replay-cache";
 import { withAnthropicHelperRefusal } from "../sidecar/auth";
 
@@ -157,13 +159,7 @@ export const WEB_SEARCH_BRIDGE_MIXED_TOOLS_ERROR_CODE = "web_search_bridge_mixed
 export const WEB_SEARCH_BRIDGE_ERROR_CODE = "web_search_bridge_failed";
 
 /** Item types whose calls the CLIENT has to execute; any of them alongside a search is mixed. */
-const CLIENT_EXECUTED_ITEM_TYPES = new Set([
-  "function_call",
-  "custom_tool_call",
-  "local_shell_call",
-  "tool_search_call",
-  "computer_call",
-]);
+const CLIENT_EXECUTED_ITEM_TYPES = CLIENT_EXECUTED_CALL_TYPE_SET;
 
 export interface PassthroughWebSearchBridgePlan {
   /** Resolved executor id. Absent credential for that backend leaves the bridge disarmed. */
@@ -1050,6 +1046,12 @@ async function* bridgeStreamBlocks(
       const message = error instanceof Error ? error.message : String(error);
       // A held-event overflow is this proxy's own bound. Attributing it to an upstream read
       // failure would blame the provider for a refusal the bridge made.
+      // The operator's explicit stallTimeoutSec expiring is a stall, reported with the same
+      // `upstream_stall_timeout` terminal the relay and adapter paths use (#8206).
+      if (error instanceof ExplicitBodyStallError) {
+        yield* emit(state.failLegFrames("upstream_stall_timeout", message));
+        return;
+      }
       yield* emit(state.failLegFrames(
         WEB_SEARCH_BRIDGE_ERROR_CODE,
         error instanceof HeldCallBudgetExceededError

@@ -51,6 +51,8 @@ The [canonical Mistral wire policy](mistral-chat.md) also covers native Chat req
 On that same host, `src/adapters/openai-chat/messages.ts` reconstructs historical thinking as native `content` chunks before assistant text, for every hosted model family. An explicit `preserveReasoningContentModels` list, including `[]`, still controls enrollment; the default preserves supplied thinking. The shared prompt projection counts that thinking. Replay can recover actual text from the existing scoped tool-call cache, but never invents placeholders or forwards generic IR signatures. Original chunk metadata and exact chunk boundaries are not retained by this text-only reconstruction. Native Chat passthrough and other destinations retain their existing behavior.
 Tests: `tests/adapters/openai/openai-chat-mistral-content.test.ts`; byte budgets retain their existing limits.
 
+Usage normalization (`usageFromOpenAIChat` in `src/adapters/openai-chat/response-events.ts`, shared by the streaming and buffered paths) reads the Chat fields first and falls back to Responses-style aliases some gateways send (#9306): `prompt_tokens` ← `input_tokens`, `completion_tokens` ← `output_tokens`, `prompt_tokens_details.cached_tokens` ← `input_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens` ← `output_tokens_details.reasoning_tokens`. A numeric Chat field always wins, zero included; an alias is read only when the Chat field carries no number. Tests: `tests/adapters/adapter-usage.test.ts`.
+
 ### Inline think-tag recovery
 
 A gateway that serves a thinking model without a server-side reasoning parser returns the chain
@@ -107,6 +109,9 @@ nonblank `id`/`name`/`namespace`, and fully representable nonempty text/image ou
 existing continuation conversation-boundary calculation. The metadata is structural,
 not authentication. Unknown/opaque/malformed parts reject the entire conversion;
 ordinary missing/empty tool call ids retain the existing translated-route 400 guard.
+On an expanded continuation, `src/responses/parser.ts` records where the new wire input starts
+in the parsed messages. This includes leading tool results. Developer guidance still follows
+those results and precedes the next conversational message.
 Passthrough and routed-compaction raw-body repairs emit it as a user turn (`externalTaskInputResponsesContent`,
 #6764); the direct native `/responses/compact` forward keeps its raw-body handling. The leaf imports no optional subsystem.
 Stateful developer-guidance injection reuses that validator for its raw insertion
@@ -296,6 +301,18 @@ lookalike hosts, and custom proxy paths fail validation. A model override replac
 merges the provider-wide default, keeping precedence deterministic. With no preference configured,
 the request body is byte-for-byte unchanged in this area and OpenRouter retains its default routing.
 
+Operators edit both fields from the dashboard Settings panel or `PATCH /api/providers`, which merges
+`modelOpenRouterRouting` per model and treats `null` as removal; the merged row still passes the
+destination and adapter validation above, so a legacy `openai-responses` row must move to `openai-chat`
+in the same PATCH. The canonical check and the preference type live in the dependency-free
+`src/providers/openrouter-routing-contract.ts`, which the dashboard bundle imports directly;
+`openrouter-routing.ts` re-exports the check for existing callers.
+The dashboard panel (`gui/src/components/provider-workspace/OpenRouterRoutingPanel.tsx`) lists one
+model's endpoints through `GET /api/providers/openrouter-endpoints`, which fetches OpenRouter's public
+`/models/{id}/endpoints` without a credential, and saves one rule per PATCH outside the settings draft.
+The dashboard must not import `src/types/provider.ts`: its inline adapter type imports pull the server
+tree into the GUI type check, which is why the preference type lives in the contract module.
+
 ## Serialized tool-call content
 
 Some Chat gateways expose one model-produced call twice: as a complete
@@ -451,12 +468,12 @@ Codex app, so tool cells group like native models — while the text still round
 `content[reasoning_text]` shape: raw deltas stream as `response.reasoning_text.delta` and the final
 item carries `content: [{type: "reasoning_text", text}]`, so Codex applies its own display policy —
 the desktop thinking band shows the "Thinking…" placeholder, and raw text appears only when
-`show_raw_agent_reasoning` is enabled. Routing raw CoT through the summary channel instead (the
+`show_raw_agent_reasoning` is enabled. Routing raw CoT through the summary channel by default (the
 #45 display intent, intentionally reverted 260911) put unsummarized thinking in the desktop band,
 which only fits native OpenAI providers that author real summaries. Diagnosis and codex-rs
 grouping evidence: `devlog/_fin/260709_native_response_pattern/`.
-Provider policy `hideRawReasoning` hides only this raw channel (summaries keep streaming); it controls
-display, not confidentiality ([Responses wire shapes](../transports/responses-wire-shapes.md)).
+Provider policy `hideRawReasoning` hides only this raw channel (summaries keep streaming); it controls display, not confidentiality ([Responses wire shapes](../transports/responses-wire-shapes.md)).
+An explicit provider `rawReasoningAsSummary: true` opts a final `openai-chat` route with Responses inbound into verbatim raw text on the summary channel, including when summary is omitted. Both bridge paths mark the display copy in the `ocxr1` replay envelope and retain the exact raw text for Chat tool continuation. On native Responses replay, the sanitizer restores that copy to the raw content channel and applies the destination's plaintext replay policy. Provider-authored summaries retain their own channel. `hideRawReasoning` and wire `summary: "none"` win for client display. `tests/responses/responses-chat-raw-summary.test.ts` covers display, fallback reset, native replay policy and Chat tool replay.
 
 Chat ingress carries `chatRawReasoningVisible` separately from parsed options: raw reasoning already
 produced upstream reaches `delta.reasoning_content` or buffered `message.reasoning_content` by default.
@@ -559,7 +576,7 @@ transport or URL fetch is added, and no client filename, payload, URL or metadat
 charges supported audio by decoded size at the conservative 256-bytes-per-token proxy, not an upstream token formula.
 
 The shared coding-agent projection in `src/adapters/coding-agent/` carries supported tool-result images as real image blocks in conversation order, history before current. Current tool-result prose retains `[image attached below]` and `[image omitted: unsupported reference]`. Qoder alone opts into omission markers for single-user input and historical user/tool-result prose through `src/adapters/qoder/image-input.ts`; CodeBuddy retains its previous bytes (historical `[image]` and single-user unsupported-reference omission), and Claude keeps its stable replay builder. Vendor tool execution stays disabled.
-CodeBuddy refuses an unquoted, line-oriented full-width-bar DSML `calls` container followed by a named bare or namespaced invoke control line in either output channel; it preserves preceding answer text, never promotes vendor prose into execution authority, and leaves discussed or quoted literals and code examples untouched. Qoder Global continues forwarding supported images without a per-model vision allowlist. CN retains its sidecar classification. Its raw-image route admits only one canonical base64 PNG of at most 1 MiB decoded in one non-developer user message, on `DeepSeek-Flash` or `Qwen3.8-Flash`; developer images, URL references, other media types/models, multiple images, tool-result images and image-bearing multi-turn replay return a fixed non-retryable 400 `unsupported_input_modality` before CLI discovery/spawn. Before CLI discovery, admission bounds encoded length, validates base64 length/padding and round-trip decoding, then checks the PNG signature and basic IHDR fields (13-byte first chunk, positive dimensions no larger than 8192 per edge or 16 million pixels, legal depth/colour pair, compression/filter/interlace). It does not decompress pixels or validate all chunks/CRCs. Invalid or oversized images receive the same fixed error event; text-only CN turns remain unrestricted by this gate.
+CodeBuddy refuses an unquoted, line-oriented full-width-bar `calls` container followed on the next line by a named bare or namespaced invoke control line in either output channel, in either observed grammar: DSML (`<｜｜DSML｜｜ calls>` / `<｜｜DSML｜｜ invoke name="…">`) or DeepSeek's native markup (`<｜tool▁calls｜>` / `<｜tool▁invoke name="…">`, #8447). It preserves preceding answer text, never promotes vendor prose into execution authority, and leaves inline, quoted, indented or fenced literals untouched (only column-zero markers outside a fence match, even when prose introduces them); a fenced example ends only at a CommonMark closing fence (indented at most three spaces, same character, at least the opener's length, nothing but trailing whitespace). Qoder Global continues forwarding supported images without a per-model vision allowlist. CN retains its sidecar classification. Its raw-image route admits only one canonical base64 PNG of at most 1 MiB decoded in one non-developer user message, on `DeepSeek-Flash` or `Qwen3.8-Flash`; developer images, URL references, other media types/models, multiple images, tool-result images and image-bearing multi-turn replay return a fixed non-retryable 400 `unsupported_input_modality` before CLI discovery/spawn. Before CLI discovery, admission bounds encoded length, validates base64 length/padding and round-trip decoding, then checks the PNG signature and basic IHDR fields (13-byte first chunk, positive dimensions no larger than 8192 per edge or 16 million pixels, legal depth/colour pair, compression/filter/interlace). It does not decompress pixels or validate all chunks/CRCs. Invalid or oversized images receive the same fixed error event; text-only CN turns remain unrestricted by this gate.
 Issue #7516 reports live verification on Windows 11 x64 with `qoderclicn 1.1.70` for those two models and a single PNG, through both `--attachment` and inline `--input-format stream-json --output-format stream-json` stdin. OpenCodex uses only stdin; attachment flags are not added. The 1 MiB decoded ceiling is local resource policy, not a vendor maximum: the reported 96×96 PNG has a 36 KiB RGBA raster; larger upstream inputs remain unverified. This is reported evidence, not a fresh live test or a guarantee for other CLI versions; operators must use the verified version (no runtime version probe is added). Injected CLI tests prove serialization, omission markers, refusals and cancellation, not upstream image understanding. Global still replays historical images with `--no-session-persistence`, whose text/image association remains unverified across turns. The scaffold/replay output guards ([ADR-7517](../clients/qoder.md#qoder-assistant-text-replay-guard)) and selector ownership ([ADR-7512](../clients/qoder.md#qoder-settings-ownership)) remain independent.
 
 Canonical Responses identity sanitation and narrowly scoped pre-output combo recovery follow [request-local target compatibility](../runtime.md#request-local-target-compatibility); other adapter contracts remain unchanged.

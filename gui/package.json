@@ -6,9 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build && vite build -c vite.classic.config.ts",
-    "lint": "oxlint .",
+    "lint": "bun run --bun oxlint .",
     "test": "bun ../scripts/test-with-pinned-bun.ts --isolate tests",
-    "lint:i18n": "oxlint src/pages src/components src/App.tsx src/main.tsx src/ui.tsx src/provider-workspace-data.ts",
+    "lint:i18n": "bun run --bun oxlint src/pages src/components src/App.tsx src/main.tsx src/ui.tsx src/provider-workspace-data.ts",
     "doctor": "npx --yes react-doctor@0.9.11 --verbose --scope changed --base origin/main --no-telemetry",
     "doctor:full": "npx --yes react-doctor@0.9.11 --verbose --scope full --no-telemetry",
     "preview": "vite preview",
@@ -47,6 +47,7 @@
   "overrides": {
     "brace-expansion": "5.0.9",
     "nanoid": "3.3.18",
-    "postcss": "8.5.26"
+    "postcss": "8.5.26",
+    "ws": "^8.23.1"
   }
 }

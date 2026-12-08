@@ -1,3 +1,4 @@
+import { ContinuationReplayRequiredError } from "../../responses/continuation-replay-required";
 import { truncationReasonFor } from "../../responses/truncated-stop-reason";
 import { normalizeRoutedAgentMessages } from "../routed-agent-messages";
 import { frameCompactionHistory } from "../../responses/compaction-history-framing";
@@ -27,6 +28,7 @@ import { repairLegacyDottedToolCallNames } from "../../responses/legacy-dotted-t
 import { preparePlaintextV2AgentMessages } from "../../responses/plaintext-v2-agent-messages";
 import { isMetaAiResponsesDestination, rewriteMuseToolNamesForUpstream } from "../../responses/muse-tool-name-alias";
 import { conversationKeyFromHeaders, threadAffinityResetActive } from "../../server/ws-thread-transport";
+import { NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL } from "../../codex/catalog/native-models";
 import { buildResponsesTransport } from "./transport";
 export { FORWARD_HEADERS } from "./transport";
 import { normalizeResponsesCodeMode } from "../responses-code-mode";
@@ -41,7 +43,7 @@ import {
   emittedFastWire,
 } from "../../providers/fastwire";
 import { dropResponsesReasoningInputItems, mapRoutedResponsesReasoningEffort, normalizeConfiguredReasoningSummaryDelivery, sanitizeReasoningInputContent, stripDisabledReasoningSummaries, stripDisabledVerbosity, stripInternalReasoningEnabled, stripNoneReasoningSummary, stripUnsupportedReasoningSummaryDelivery } from "./reasoning";
-import { repairUrlCitationAnnotations, scrubOcxCompactionItems, stripUnsupportedOutputInclude, stripArkKimiOrphanCipher, stripCanonicalOnlyInputItems, stripCanonicalOnlyToolFields, stripCanonicalOnlyTopLevelFields, stripInternalChatMessageMetadataPassthrough, stripInvalidItemIds, stripItemIdsWhenUnstored, stripProviderInputItemMetadata, stripRejectedSamplingParams } from "./request-strips";
+import { repairUrlCitationAnnotations, scrubOcxCompactionItems, stripUnsupportedOutputInclude, stripArkKimiOrphanCipher, stripCanonicalOnlyChatgptTopLevelFields, stripCanonicalOnlyInputItems, stripCanonicalOnlyToolFields, stripCanonicalOnlyTopLevelFields, stripInternalChatMessageMetadataPassthrough, stripInvalidItemIds, stripItemIdsWhenUnstored, stripProviderInputItemMetadata, stripRejectedSamplingParams } from "./request-strips";
 import { notePlaintextReasoningDropped } from "./plaintext-reasoning-notice";
 import { stripCanonicalForwardPromptCacheOptions, stripDeprecatedPromptCacheRetention } from "./prompt-cache";
 import { isPlainObject } from "./internal";
@@ -60,6 +62,7 @@ import { normalizeMuseToolChoice } from "./muse-tool-choice";
 import { declaresHostedWebSearch, projectHostedSearchHistory, renderCompactionSearchHistoryItems } from "./compaction-search-history";
 import { isKimiCodingResponsesHttpsUrl, stripKimiEmptyAssistantMessages } from "./empty-assistant";
 import { normalizeOpenGatewayResponsesInput } from "./opengateway-input";
+import { normalizeZaiResponsesInput } from "./zai-input";
 
 /**
  * Identifies DeepSeek's strict Responses replay contract: tool-bearing continuations need
@@ -106,7 +109,7 @@ function codexResponsesLiteSelected(headers: Record<string, string>, body: unkno
  * be applied here. Images go too: a summary needs no pixels, and a text-only
  * gateway would reject them.
  */
-function buildRoutedCompactionBody(body: unknown, responsesLite: boolean): unknown {
+function buildRoutedCompactionBody(body: unknown, responsesLite: boolean, prompt = COMPACT_PROMPT): unknown {
   if (!isPlainObject(body)) return body;
   // `text` goes with the tool fields: the summary must be prose, not schema-constrained JSON.
   const { tools: _tools, tool_choice: _toolChoice, parallel_tool_calls: _parallel, text: _text, ...rest } = body;
@@ -123,7 +126,7 @@ function buildRoutedCompactionBody(body: unknown, responsesLite: boolean): unkno
     ...(responsesLite ? { parallel_tool_calls: false } : {}),
     input: [
       ...(stripInputImagesDeep(kept) as unknown[]),
-      { type: "message", role: "user", content: [{ type: "input_text", text: COMPACT_PROMPT }] },
+      { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] },
     ],
   };
 }
@@ -169,6 +172,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       const { url, headers } = buildResponsesTransport(provider, incoming);
 
       const forward = provider.authMode === "forward";
+      const stateless = provider.statelessResponses === true;
       let convertedRoutedCustomToolNames: Set<string> | undefined;
       let routedCustomToolRepairNames: Set<string> | undefined;
       let convertedRoutedToolSearchNames: Set<string> | undefined;
@@ -216,7 +220,6 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       // stripPreviousResponseId() intentionally returns its input on a no-op. Detach before the
       // tier write so a force-fast/default decision can never mutate parsed._rawBody.
       outBody = applyTierDecisionToResponsesBody(outBody, parsed.options?.tierDecision);
-      const stateless = provider.statelessResponses === true;
       const adjacentToolResults = provider.requiresAdjacentResponsesToolResults === true;
       // Adjacency reorders items the upstream would accept in some order. Pairing synthesizes an
       // item the client never sent, which is a larger claim about the conversation, so it is its
@@ -239,6 +242,11 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       }
       const synthesizeMissingCallOutputs = !forward && (stateless || pairedToolResults);
       if (forward || stateless || pairedToolResults) {
+        // Orphan repair lowers a keyless task delivery to a user message and loses its envelope.
+        // Ordinary repaired outputs still need the usual framing pass after repair.
+        if (parsed._compactionRequest !== true && !isOpenAiOperatedResponsesDestination(provider) && isPlainObject(outBody)) {
+          outBody = frameCompactionHistory(outBody, { externalTasksOnly: true });
+        }
         // A stateful destination can resolve an output-only delta against the call stored behind
         // an unexpanded previous_response_id. All other shapes have no hidden call to preserve.
         const repairOrphanOutputs = forward || stateless || !unexpandedMiss;
@@ -332,6 +340,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         if (!isMetaAiResponsesDestination(url)) outBody = promoteClientLoadedTools(outBody);
       }
       if (!isCanonicalOpenAiForwardProvider(provider)) {
+        outBody = stripCanonicalOnlyChatgptTopLevelFields(outBody);
         const rewritten = rewriteRoutedCustomToolsForUpstream(
           outBody,
           provider.supportsResponsesCustomTools,
@@ -361,13 +370,15 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         outBody = injectXaiResponsesXSearch(outBody, provider, parsed._replayPrefixLen);
         // xAI, Meta, Azure and Kimi Code (#8075) answer 400 for `output.encrypted_content`
         // instead of ignoring it; Codex Desktop asks for it on every turn (#7878).
+        // Go multiplexes backends with different include support (#8702). Use its exact
+        // destination's common compatibility policy rather than a model-name allowlist.
         // Azure also rejects this exact include entry, including on plain Responses routes.
         const isAzureResponses = provider.adapter === "azure" || provider.adapter === "azure-openai"
           || new URL(url).hostname.toLowerCase().endsWith(".openai.azure.com");
         const arkKimi = !forward && provider.arkKimiResponsesModels?.includes(parsed.modelId);
         if (arkKimi) outBody = stripArkKimiOrphanCipher(outBody);
         if (isXaiResponsesDestination(provider) || isMetaAiResponsesDestination(url) || isAzureResponses
-          || isKimiCodingResponsesHttpsUrl(url) || arkKimi) {
+          || isKimiCodingResponsesHttpsUrl(url) || arkKimi || isOpenCodeGoResponsesUrl(url)) {
           outBody = stripUnsupportedOutputInclude(outBody);
         }
         // xAI and explicitly classified compatible gateways reject these OpenAI web_search
@@ -404,7 +415,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       // sanitizers below can still run after it.
       outBody = normalizeResponsesCodeMode(outBody, parsed, provider);
       if (parsed._compactionRequest === true && (!supportsNativeResponsesCompactionTrigger(provider) || parsed._portableCompaction === true)) {
-        outBody = buildRoutedCompactionBody(outBody, new Headers(headers).get(CODEX_RESPONSES_LITE_HEADER) === "true");
+        outBody = buildRoutedCompactionBody(outBody, new Headers(headers).get(CODEX_RESPONSES_LITE_HEADER) === "true", parsed._routedCompactionPrompt);
       }
       // Run after routed compaction so nested input_image parts are replaced before a malformed
       // tool output is flattened to text and can no longer be inspected structurally.
@@ -438,6 +449,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
                 ),
                 {
                   preserveRawReasoningContent: provider.preserveResponsesReasoningContent === true,
+                  translatorBudget,
                   dropNullContentChannel: !isOpenAiOperatedResponsesDestination(provider),
                   stripEncryptedContent: threadServingIdentityChanged || requiresPlaintextReasoningReplay(provider),
                   dropForeignItemId: parsed._dropForeignReasoningItemIds === true,
@@ -487,6 +499,17 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         finalBody = { ...finalBody, stream: true };
       }
       if (isCanonicalOpenAiForwardProvider(provider)) {
+        if (parsed._anthropicInbound === true && !parsed._compactionRequest && isPlainObject(finalBody)
+          && (finalBody.model === NATIVE_GPT62_SOL_MODEL || finalBody.model === NATIVE_GPT62_ASTRA_MODEL)
+          && typeof finalBody.instructions === "string" && finalBody.instructions.length > 0
+          && Array.isArray(finalBody.input)) {
+          // GPT-6.2 can reuse the Claude system prompt when it is part of the input prefix.
+          const { instructions, input, ...rest } = finalBody;
+          finalBody = {
+            ...rest,
+            input: [{ type: "message", role: "developer", content: [{ type: "input_text", text: instructions }] }, ...input],
+          };
+        }
         const override = (provider as { _codexAccountOverride?: { chatgptAccountId: string; kind?: string } })._codexAccountOverride;
         if (override && override.kind !== "main-pool") {
           finalBody = isolateCodexPoolClientMetadata(finalBody, override.chatgptAccountId);
@@ -526,6 +549,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         finalBody = projectHostedSearchHistory(finalBody);
       }
       finalBody = normalizeOpenGatewayResponsesInput(finalBody, url);
+      finalBody = normalizeZaiResponsesInput(finalBody, url);
       observeOutbound(parsed._rawBody, finalBody, headers);
       if (!isCanonicalOpenAiForwardProvider(provider)) {
         validateFinalCustomToolCompatibility(finalBody, provider.supportsResponsesCustomTools);
@@ -533,6 +557,15 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       let wireBody = applyGithubCopilotContextTier(finalBody, provider, parsed.modelId, incoming.providerName);
       if (isOpenAiOperatedResponsesDestination(provider) || provider.reasoningWireFormat !== "gateway-object") {
         wireBody = stripInternalReasoningEnabled(wireBody);
+      }
+      // xAI cannot take a continuation ID and instructions together. Check the
+      // final wire because a portable checkpoint can append instructions late.
+      // Do not guess that the remote history contains this turn's instructions,
+      // or drop the ID while the request still omits earlier turns.
+      if (!forward && !stateless && isXaiResponsesDestination(provider)
+        && isPlainObject(wireBody) && typeof wireBody.previous_response_id === "string"
+        && wireBody.instructions !== undefined) {
+        throw new ContinuationReplayRequiredError();
       }
       const body = JSON.stringify(wireBody);
       const releaseBodyObservation = translatorBudget.observeExternallyCapped(
@@ -546,6 +579,8 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         body,
         hostedToolSubstitutions,
         ...(isPlainObject(wireBody) && typeof wireBody.model === "string" ? { outboundModelId: wireBody.model } : {}),
+        ...(isPlainObject(wireBody) && isPlainObject(wireBody.access_programs)
+          && wireBody.access_programs.cyber === "daybreak_blue" ? { outboundDaybreakBlue: true as const } : {}),
         releaseBodyObservation,
         ...(convertedRoutedCustomToolNames ? { convertedRoutedCustomToolNames } : {}),
         ...(routedCustomToolRepairNames ? { routedCustomToolRepairNames } : {}),

@@ -420,10 +420,12 @@ async function fetchOpenRouterQuota(provider: string, config: OcxProviderConfig)
 /**
  * DeepSeek `GET /user/balance` — the account's granted + topped-up credit
  * balance. The payload places `total_balance` / `granted_balance` inside
- * entries of `balance_infos` (one row per currency); the row for the account's
- * currency is selected by preference. `granted_balance` is a CURRENT balance
- * component, not the original grant ceiling, so no consumed percentage is
- * fabricated — the balance is reported as a balance-only window.
+ * entries of `balance_infos` (one row per currency); every positive-balance
+ * currency wallet is reported (ordered USD, CNY, then others), falling back
+ * to the highest-priority row when all valid wallets are zero.
+ * `granted_balance` is a CURRENT balance component, not the original grant
+ * ceiling, so no consumed percentage is fabricated — each wallet is reported
+ * as a balance-only window.
  */
 async function fetchDeepSeekQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
   if (!isCanonicalDeepSeekBaseUrl(config.baseUrl)) return null;
@@ -441,31 +443,48 @@ async function fetchDeepSeekQuota(provider: string, config: OcxProviderConfig): 
   }
   const body = asRecord(await readQuotaJson(response));
   // The payload nests balances under `balance_infos` rows keyed by currency;
-  // prefer a USD row, then CNY, then the first row that parses.
+  // parse every valid currency row, display all non-zero wallets (USD before
+  // CNY before others), and fall back to the top-priority row when all are zero.
   const infos = Array.isArray(body?.balance_infos) ? body.balance_infos as unknown[] : null;
-  const rows = infos
-    ? infos.map((raw): Record<string, unknown> | null => asRecord(raw)).filter((r): r is Record<string, unknown> => r !== null)
-    : [];
-  const pick = (currency: string): Record<string, unknown> | null =>
-    rows.find(row => String(row.currency ?? "").toUpperCase() === currency) ?? null;
-  const preferred = pick("USD") ?? pick("CNY") ?? rows[0] ?? null;
-  if (!preferred) return null;
-  const totalBalance = toFiniteNumber(preferred.total_balance);
-  const grantedBalance = toFiniteNumber(preferred.granted_balance);
-  const toppedUp = toFiniteNumber(preferred.topped_up_balance);
-  const balance = totalBalance ?? grantedBalance ?? toppedUp;
-  if (balance === undefined || balance < 0) return null;
-  // The rows are currency-scoped, so the symbol has to follow the row that was
-  // picked: the two glyph currencies keep their sign, any other ISO code
-  // prefixes the amount, and a row without one keeps the legacy dollar.
-  const currency = String(preferred.currency ?? "").trim().toUpperCase();
-  const sign = currency === "CNY" ? "¥" : currency === "" || currency === "USD" ? "$" : `${currency} `;
-  const amount = (value: number) => `${sign}${value.toFixed(2)}`;
-  const label = grantedBalance !== undefined && grantedBalance > 0
-    ? `API balance (${amount(balance)} total, ${amount(grantedBalance)} granted)`
-    : `API balance (${amount(balance)})`;
+  if (!infos) return null;
+  type DeepSeekWallet = { currency: string; balance: number; grantedBalance?: number };
+  const wallets: DeepSeekWallet[] = [];
+  const seenCurrencies = new Set<string>();
+  for (const raw of infos) {
+    const row = asRecord(raw);
+    if (!row) continue;
+    const totalBalance = toFiniteNumber(row.total_balance);
+    const grantedBalance = toFiniteNumber(row.granted_balance);
+    const toppedUp = toFiniteNumber(row.topped_up_balance);
+    const balance = totalBalance ?? grantedBalance ?? toppedUp;
+    if (balance === undefined || balance < 0) continue;
+    const currency = typeof row.currency === "string" ? row.currency.trim().toUpperCase() : "";
+    if (seenCurrencies.has(currency)) continue;
+    seenCurrencies.add(currency);
+    wallets.push({
+      currency,
+      balance,
+      ...(grantedBalance !== undefined ? { grantedBalance } : {}),
+    });
+  }
+  if (wallets.length === 0) return null;
+  const currencyRank = (currency: string): number => (currency === "USD" ? 0 : currency === "CNY" ? 1 : 2);
+  wallets.sort((a, b) => currencyRank(a.currency) - currencyRank(b.currency));
+  const nonZero = wallets.filter(wallet => wallet.balance > 0);
+  const selected = nonZero.length > 0 ? nonZero : wallets.slice(0, 1);
+  // The rows are currency-scoped, so the symbol has to follow each row:
+  // the two glyph currencies keep their sign, any other ISO code prefixes
+  // the amount, and a row without one keeps the legacy dollar.
+  const customWindows = selected.map(wallet => {
+    const sign = wallet.currency === "CNY" ? "¥" : wallet.currency === "" || wallet.currency === "USD" ? "$" : `${wallet.currency} `;
+    const amount = (value: number) => `${sign}${value.toFixed(2)}`;
+    const label = wallet.grantedBalance !== undefined && wallet.grantedBalance > 0
+      ? `API balance (${amount(wallet.balance)} total, ${amount(wallet.grantedBalance)} granted)`
+      : `API balance (${amount(wallet.balance)})`;
+    return { label, percent: 0 };
+  });
   return report(provider, "deepseek:balance", {
-    customWindows: [{ label, percent: 0 }],
+    customWindows,
     updatedAt: Date.now(),
   });
 }
@@ -946,41 +965,79 @@ async function fetchMoonshotQuota(provider: string, config: OcxProviderConfig): 
  * Venice `GET /api/v1/billing/balance` — DIEM (native credits) or USD balance.
  * Shows the remaining balance; epoch allocation progress when present.
  */
+function veniceBalanceWindows(data: Record<string, unknown>): Array<{ label: string; percent: number }> | null {
+  const balances = asRecord(data.balances);
+  const diemBalance =
+    toFiniteNumber(data.balance) ??
+    toFiniteNumber(balances?.DIEM) ??
+    toFiniteNumber(balances?.diem);
+  const usdBalance =
+    toFiniteNumber(data.balance_usd) ??
+    toFiniteNumber(balances?.USD) ??
+    toFiniteNumber(balances?.usd);
+  if (diemBalance === undefined && usdBalance === undefined) return null;
+  const epochUsed = toFiniteNumber(data.diem_epoch_used);
+  const epochAllocated = toFiniteNumber(data.diem_epoch_allocated);
+  let diemPercent = 0;
+  if (epochAllocated !== undefined && epochAllocated > 0 && epochUsed !== undefined) {
+    const normalized = normalizePercent((epochUsed / epochAllocated) * 100);
+    if (normalized === undefined) return null;
+    diemPercent = normalized;
+  }
+  const windows: Array<{ label: string; percent: number }> = [];
+  if (diemBalance !== undefined) {
+    windows.push({ label: `DIEM balance (${diemBalance.toFixed(2)})`, percent: diemPercent });
+  }
+  if (usdBalance !== undefined) {
+    windows.push({ label: `USD balance ($${usdBalance.toFixed(2)})`, percent: 0 });
+  }
+  return windows;
+}
+
+/**
+ * Venice `GET /billing/balance` (Admin key) with fallback to
+ * `GET /api_keys/rate_limits` (Inference or Admin key).
+ */
 async function fetchVeniceQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaProbeResult> {
   if (!isCanonicalVeniceBaseUrl(config.baseUrl)) return null;
   const apiKey = resolveProviderApiKey(config.apiKey)?.trim();
   if (!apiKey) return null;
-  const response = await quotaFetch(provider, config, `${VENICE_BASE_URL}/billing/balance`, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
+  const headers = { Accept: "application/json", Authorization: `Bearer ${apiKey}` };
+  const billingResponse = await quotaFetch(provider, config, `${VENICE_BASE_URL}/billing/balance`, {
+    headers,
+    redirect: "error",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  }).catch(() => null);
+  if (billingResponse?.ok) {
+    const body = asRecord(await readQuotaJson(billingResponse));
+    const data = asRecord(body?.data) ?? body;
+    const windows = data ? veniceBalanceWindows(data) : null;
+    if (windows) {
+      return report(provider, "venice:billing-balance", {
+        customWindows: windows,
+        updatedAt: Date.now(),
+      });
+    }
+  }
+  const rateLimitsResponse = await quotaFetch(provider, config, `${VENICE_BASE_URL}/api_keys/rate_limits`, {
+    headers,
     redirect: "error",
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
-  if (!response.ok) {
-    return response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429
+  if (!rateLimitsResponse.ok) {
+    return rateLimitsResponse.status >= 400 &&
+      rateLimitsResponse.status < 500 &&
+      rateLimitsResponse.status !== 408 &&
+      rateLimitsResponse.status !== 429
       ? TERMINAL_QUOTA_FAILURE
       : null;
   }
-  const body = asRecord(await readQuotaJson(response));
-  const data = asRecord(body?.data) ?? body;
-  if (!data) return null;
-  const diemBalance = toFiniteNumber(data.balance);
-  const usdBalance = toFiniteNumber(data.balance_usd);
-  const epochUsed = toFiniteNumber(data.diem_epoch_used);
-  const epochAllocated = toFiniteNumber(data.diem_epoch_allocated);
-  if (diemBalance === undefined && usdBalance === undefined) return null;
-  const label = diemBalance !== undefined
-    ? `DIEM balance (${Math.round(diemBalance)})`
-    : `USD balance ($${usdBalance?.toFixed(2) ?? "?"})`;
-  if (epochAllocated !== undefined && epochAllocated > 0 && epochUsed !== undefined) {
-    const percent = normalizePercent((epochUsed / epochAllocated) * 100);
-    if (percent === undefined) return null;
-    return report(provider, "venice:billing-balance", {
-      customWindows: [{ label, percent }],
-      updatedAt: Date.now(),
-    });
-  }
-  return report(provider, "venice:billing-balance", {
-    customWindows: [{ label, percent: 0 }],
+  const rateLimitsBody = asRecord(await readQuotaJson(rateLimitsResponse));
+  const rateLimitsData = asRecord(rateLimitsBody?.data) ?? rateLimitsBody;
+  const rateLimitWindows = rateLimitsData ? veniceBalanceWindows(rateLimitsData) : null;
+  if (!rateLimitWindows) return null;
+  return report(provider, "venice:rate-limits", {
+    customWindows: rateLimitWindows,
     updatedAt: Date.now(),
   });
 }
@@ -1530,7 +1587,9 @@ export function keyQuotaReaderForProvider(name: string, provider: OcxProviderCon
       return bearer ? fetchKimiQuota(id, config, bearer) : null;
     };
   }
-  if (name === "commandcode" && isCanonicalCommandCodeBaseUrl(provider.baseUrl)) {
+  // The canonical-URL guard alone decides eligibility: a key-auth provider registered under any
+  // name (e.g. a second Command Code account) still probes, and a lookalike host dispatches nothing.
+  if (isCanonicalCommandCodeBaseUrl(provider.baseUrl)) {
     return async (id, config) => {
       const bearer = await resolveCommandCodeQuotaBearer(config);
       return bearer ? fetchCommandCodeQuota(id, config, bearer) : null;
@@ -1552,7 +1611,8 @@ export function keyQuotaReaderForProvider(name: string, provider: OcxProviderCon
   if (["zai", "glm", "glm-cn", "zhipu-bigmodel-coding", "zhipu-bigmodel-responses"].includes(name) && isCanonicalZaiBaseUrl(provider.baseUrl)) return fetchZaiQuota;
   if (["minimax", "minimax-cn"].includes(name) && isCanonicalMinimaxBaseUrl(provider.baseUrl)) return fetchMinimaxQuota;
   if (name === "moonshot" && isCanonicalMoonshotBaseUrl(provider.baseUrl)) return fetchMoonshotQuota;
-  if (name === "venice" && isCanonicalVeniceBaseUrl(provider.baseUrl)) return fetchVeniceQuota;
+  // The canonical-URL guard alone decides eligibility so custom Venice aliases also probe.
+  if (isCanonicalVeniceBaseUrl(provider.baseUrl)) return fetchVeniceQuota;
   if (name === "synthetic" && isCanonicalSyntheticBaseUrl(provider.baseUrl)) return fetchSyntheticQuota;
   if (name === "deepinfra" && isCanonicalDeepInfraBaseUrl(provider.baseUrl)) return fetchDeepInfraQuota;
   if (name === "neuralwatt" && isCanonicalNeuralwattBaseUrl(provider.baseUrl)) return fetchNeuralwattQuota;

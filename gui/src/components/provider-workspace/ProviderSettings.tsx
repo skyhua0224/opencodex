@@ -26,6 +26,9 @@ import { isVertexProvider, providerSupportsLiveModelDiscovery } from "../../prov
 import type { CatalogPreset } from "../provider-catalog/provider-presets";
 import { authModeLabel } from "./ProviderRail";
 import { ProviderProtocolPanel } from "./ProviderProtocolPanel";
+import ProviderModelDiscovery from "./ProviderModelDiscovery";
+import OpenRouterRoutingPanel from "./OpenRouterRoutingPanel";
+import { isCanonicalOpenRouterTarget } from "../../../../src/providers/openrouter-routing-contract";
 import { ProviderKeyPacing, type KeyPacingDraft, type KeyPacingStatus } from "./ProviderKeyPacing";
 import type { WorkspaceItem, ProviderUpdateCallback } from "./types";
 import {
@@ -46,6 +49,7 @@ import {
   type ProviderSettingsDraft,
 } from "../../provider-workspace/target-drafts";
 import { useRenderTargetCapture } from "../../use-render-target-capture";
+import { useDaybreakModelOptions } from "./use-daybreak-model-options";
 
 const ADAPTERS = ["openai-responses", "openai-chat", "anthropic", "google", "azure-openai", "cursor"] as const;
 const EMPTY_MODELS: string[] = [];
@@ -77,6 +81,13 @@ type ProviderSettingsProps = {
   onRegisterSave?: (save: (() => Promise<boolean>) | null) => void;
   /** Lets the leave dialog use this form's owner-checked discard. */
   onRegisterDiscard?: (discard: (() => void) | null) => void;
+  /**
+   * A non-zero token asks this form to bring the Codex account mode control into view and focus
+   * it (the Codex Auth mode badge, #8501). A token present at mount counts as a new request.
+   */
+  accountModeFocusToken?: number;
+  /** Called once the account mode focus request has been handled. */
+  onAccountModeFocused?: () => void;
 };
 
 /**
@@ -99,6 +110,7 @@ export default function ProviderSettings(props: ProviderSettingsProps) {
 
 function ProviderSettingsForm({
   item, availableModels = EMPTY_MODELS, apiBase, targetKey, targetLabel, draftStore, onUpdateProvider, onDirtyChange, onRegisterSave, onRegisterDiscard,
+  accountModeFocusToken = 0, onAccountModeFocused,
 }: ProviderSettingsProps & { targetKey: string; draftStore: ProviderDraftStore }) {
   const t = useT();
   // This mount's identity in the draft store. Created once per mount, so a newer
@@ -119,12 +131,16 @@ function ProviderSettingsForm({
   const [project, setProject] = useState(initial.draft.project);
   const [location, setLocation] = useState(initial.draft.location);
   const [defaultModel, setDefaultModel] = useState(initial.draft.defaultModel);
+  const [codexDaybreakModel, setCodexDaybreakModel] = useState(initial.draft.codexDaybreakModel);
   const [authMode, setAuthMode] = useState(initial.draft.authMode);
   const [apiKeyTransport, setApiKeyTransport] = useState(initial.draft.apiKeyTransport);
   const [note, setNote] = useState(initial.draft.note);
   const [allowPrivateNetwork, setAllowPrivateNetwork] = useState(initial.draft.allowPrivateNetwork);
   const [preserveReasoningReplay, setPreserveReasoningReplay] = useState(initial.draft.preserveReasoningReplay);
   const [liveModels, setLiveModels] = useState(initial.draft.liveModels);
+  const [subscriptionRetries, setSubscriptionRetries] = useState(initial.draft.subscriptionRetries);
+  const [subscriptionRetryHoldMs, setSubscriptionRetryHoldMs] = useState(initial.draft.subscriptionRetryHoldMs);
+  const [extendedOverloadWait, setExtendedOverloadWait] = useState(initial.draft.extendedOverloadWait);
   const [cursorHttpVersion, setCursorHttpVersion] = useState<CursorHttpVersion>(initial.draft.cursorHttpVersion);
   const [baseline, setBaseline] = useState<ProviderSettingsDraft>(initial.baseline);
   const [saving, setSaving] = useState(false);
@@ -136,6 +152,22 @@ function ProviderSettingsForm({
   const [accountMode, setAccountMode] = useState<"pool" | "direct">(item.codexAccountMode ?? "pool");
   const [modeSaving, setModeSaving] = useState(false);
   const [modeMsg, setModeMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const accountModeFieldRef = useRef<HTMLLabelElement>(null);
+  // Starts at 0 so a deep link that mounts this form together with the Settings tab still focuses.
+  const handledAccountModeFocusRef = useRef(0);
+  useEffect(() => {
+    if (!accountModeFocusToken || accountModeFocusToken === handledAccountModeFocusRef.current) return;
+    handledAccountModeFocusRef.current = accountModeFocusToken;
+    const field = accountModeFieldRef.current;
+    if (field) {
+      field.scrollIntoView?.({ block: "center" });
+      // The trigger is disabled while a save or mode change runs; the field still takes focus.
+      const trigger = field.querySelector<HTMLButtonElement>("#pws-codex-account-mode");
+      if (trigger && !trigger.disabled) trigger.focus();
+      else field.focus();
+    }
+    onAccountModeFocused?.();
+  }, [accountModeFocusToken, onAccountModeFocused]);
   const [baseUrlChoices, setBaseUrlChoices] = useState<CatalogPreset["baseUrlChoices"]>();
   // "" is the same-origin dashboard and must load like any other server base.
   const [choicesStatus, setChoicesStatus] = useState<ChoicesStatus>(apiBase !== undefined ? "loading" : "idle");
@@ -153,12 +185,13 @@ function ProviderSettingsForm({
   const [pacingStatus, setPacingStatus] = useState<PacingStatus | null>(null);
 
   const draft = useMemo<ProviderSettingsDraft>(() => ({
-    adapter, baseUrl, project, location, defaultModel, authMode, apiKeyTransport, note,
-    allowPrivateNetwork, preserveReasoningReplay, liveModels, cursorHttpVersion,
+    adapter, baseUrl, project, location, defaultModel, codexDaybreakModel, authMode, apiKeyTransport, note,
+    allowPrivateNetwork, preserveReasoningReplay, liveModels, cursorHttpVersion, subscriptionRetries,
+    subscriptionRetryHoldMs, extendedOverloadWait,
     pacingEnabled, keyPacing, pacingRpm, pacingDelay, pacingConcurrency, pacingModels,
-  }), [adapter, allowPrivateNetwork, apiKeyTransport, authMode, baseUrl, cursorHttpVersion, defaultModel,
+  }), [adapter, allowPrivateNetwork, apiKeyTransport, authMode, baseUrl, codexDaybreakModel, cursorHttpVersion, defaultModel,
     keyPacing, liveModels, location, note, pacingConcurrency, pacingDelay, pacingEnabled, pacingModels, pacingRpm,
-    preserveReasoningReplay, project]);
+    preserveReasoningReplay, project, subscriptionRetries, subscriptionRetryHoldMs, extendedOverloadWait]);
 
   const applyDraft = (next: ProviderSettingsDraft) => {
     setAdapter(next.adapter);
@@ -166,12 +199,16 @@ function ProviderSettingsForm({
     setProject(next.project);
     setLocation(next.location);
     setDefaultModel(next.defaultModel);
+    setCodexDaybreakModel(next.codexDaybreakModel);
     setAuthMode(next.authMode);
     setApiKeyTransport(next.apiKeyTransport);
     setNote(next.note);
     setAllowPrivateNetwork(next.allowPrivateNetwork);
     setPreserveReasoningReplay(next.preserveReasoningReplay);
     setLiveModels(next.liveModels);
+    setSubscriptionRetries(next.subscriptionRetries);
+    setSubscriptionRetryHoldMs(next.subscriptionRetryHoldMs);
+    setExtendedOverloadWait(next.extendedOverloadWait);
     setCursorHttpVersion(next.cursorHttpVersion);
     setPacingEnabled(next.pacingEnabled);
     setKeyPacing({ ...next.keyPacing, ...(next.keyPacing.keys ? { keys: { ...next.keyPacing.keys } } : {}) });
@@ -306,6 +343,9 @@ function ProviderSettingsForm({
   const supportsApiKeyTransport = adapter.trim() === "anthropic" && authMode === "key";
   const openAiState = item.name === "openai" ? openAiAccountProviderState(item) : "invalid";
   const isCanonicalOpenAi = openAiState === "ready" || openAiState === "disabled";
+  const showDaybreak = isCanonicalOpenAi && item.supportsCodexDaybreakModelSelection === true;
+  const { models: daybreakOptions, failed: daybreakLookupFailed, retry: retryDaybreakLookup } =
+    useDaybreakModelOptions(apiBase ?? "", accountMode, showDaybreak);
   // Lock plain baseUrl for presets while loading or when there is no picker.
   // On fetch error, keep it editable so allowBaseUrlOverride providers are not trapped.
   const plainBaseUrlLocked = isPreset && choicesStatus !== "error";
@@ -314,6 +354,13 @@ function ProviderSettingsForm({
     if (!onUpdateProvider) { setMsg({ ok: false, text: t("pws.updatesUnavailable") }); return false; }
     if (modeSaving) return false;
     if (conflict) { setMsg({ ok: false, text: t("pws.draftConflictResolveFirst") }); return false; }
+    if (isCanonicalOpenAi && codexDaybreakModel && codexDaybreakModel !== baseline.codexDaybreakModel
+        && !daybreakOptions?.includes(codexDaybreakModel)) {
+      const message = daybreakOptions ? t("pws.daybreakModelUnavailable", { model: codexDaybreakModel })
+        : t(daybreakLookupFailed ? "pws.daybreakModelLookupFailed" : "common.loading");
+      setMsg({ ok: false, text: message });
+      return false;
+    }
     const saveTarget = targetKey;
     const saveProvider = item.name;
     const saveAuthority = authorityRef.current;
@@ -550,6 +597,37 @@ function ProviderSettingsForm({
           <input className="input" value={location} onChange={e => setLocation(e.target.value)} placeholder="us-central1" />
         </label>
       </>}
+      {isCanonicalOpenAi && (
+        <div className="pwi-settings-field">
+          <span className="pwi-settings-label">{t("pws.subscriptionRetries")}</span>
+          <Select fullWidth label={t("pws.subscriptionRetries")} value={subscriptionRetries} onChange={value => {
+            setSubscriptionRetries(value);
+            if (Number(value) === 0) setExtendedOverloadWait(false);
+          }}
+            options={[{ value: "", label: t("pws.subscriptionRetriesDefault") }, ...Array.from({ length: 10 }, (_, i) => ({
+              value: String(i), label: String(i),
+            }))]} />
+          <label className="pwi-settings-field">
+            <span className="pwi-settings-label">{t("pws.subscriptionRetryHold")}</span>
+            <input className="input" type="number" min="1000" max="120000" step="1000"
+              value={subscriptionRetryHoldMs} onChange={e => setSubscriptionRetryHoldMs(e.target.value)}
+              placeholder="10000" />
+          </label>
+          <span className="pwi-settings-hint">{t("pws.subscriptionRetriesHint")}</span>
+        </div>
+      )}
+      {isCanonicalOpenAi && Number(subscriptionRetries) > 0 && (
+        <div className="pwi-settings-field">
+          <span className="pwi-settings-label">{t("pws.overloadWait")}</span>
+          <Select fullWidth label={t("pws.overloadWait")} value={extendedOverloadWait ? "extended" : "standard"}
+            onChange={value => setExtendedOverloadWait(value === "extended")}
+            options={[
+              { value: "standard", label: t("pws.overloadWaitStandard") },
+              { value: "extended", label: t("pws.overloadWaitExtended") },
+            ]} />
+          <span className="pwi-settings-hint">{t("pws.overloadWaitHint")}</span>
+        </div>
+      )}
       {adapter.trim() === "cursor" && (
         <label className="pwi-settings-field">
           <span className="pwi-settings-label">{t("pws.cursorTransport")}</span>
@@ -586,11 +664,35 @@ function ProviderSettingsForm({
           ]} />
         )}
       </label>
+      {showDaybreak && (
+        <div className="pwi-settings-field">
+          <span className="pwi-settings-label">{t("pws.daybreakModel")}</span>
+          <Select fullWidth label={t("pws.daybreakModel")} value={codexDaybreakModel} onChange={setCodexDaybreakModel}
+            options={[
+              { value: "", label: t("pws.daybreakModelAuto") },
+              ...(daybreakOptions ?? []).map(value => ({ value, label: value })),
+              ...(codexDaybreakModel && !daybreakOptions?.includes(codexDaybreakModel)
+                ? [{ value: codexDaybreakModel, label: daybreakOptions
+                  ? t("pws.daybreakModelUnavailable", { model: codexDaybreakModel }) : codexDaybreakModel, disabled: true }]
+                : []),
+            ]} />
+          {daybreakLookupFailed ? (
+            <div className="pwi-settings-hint">
+              <span role="status">{t("pws.daybreakModelLookupFailed")}</span>{" "}
+              <button type="button" className="btn btn-sm" onClick={retryDaybreakLookup}>{t("common.retry")}</button>
+            </div>
+          ) : (
+            <span className="pwi-settings-hint">{!daybreakOptions ? t("common.loading")
+              : t(daybreakOptions.length ? "pws.daybreakModelHint" : "pws.daybreakModelNoOptions")}</span>
+          )}
+        </div>
+      )}
       {isCanonicalOpenAi && (
-        <label className="pwi-settings-field">
+        <label className="pwi-settings-field" ref={accountModeFieldRef} tabIndex={-1}>
           <span className="pwi-settings-label">{t("codexAuth.accountModeTitle")}</span>
           <Select
             fullWidth
+            id="pws-codex-account-mode"
             label={t("codexAuth.accountModeTitle")}
             value={accountMode}
             disabled={modeSaving || saving}
@@ -649,6 +751,19 @@ function ProviderSettingsForm({
           <span className="muted text-label" style={{ display: "block", marginTop: 2 }}>{t("pws.liveModelsDesc")}</span>
         </span>
       </label>
+      {apiBase !== undefined && liveModelDiscoverySupported && item.liveModels !== false && (
+        <ProviderModelDiscovery key={JSON.stringify([targetKey, apiBase, item.name])} apiBase={apiBase} provider={item.name} />
+      )}
+      {apiBase !== undefined && isCanonicalOpenRouterTarget(item.baseUrl) && (
+        <OpenRouterRoutingPanel
+          key={JSON.stringify(["openrouter-routing", targetKey, apiBase, item.name])}
+          item={item}
+          availableModels={availableModels}
+          apiBase={apiBase}
+          targetKey={targetKey}
+          onUpdateProvider={onUpdateProvider}
+        />
+      )}
       <section className="pwi-pacing-card" aria-labelledby="pwi-pacing-title">
         <div className="pwi-pacing-head">
           <div><h3 id="pwi-pacing-title">{t("pws.pacingTitle")}</h3><p>{t("pws.pacingDesc")}</p></div>

@@ -39,6 +39,7 @@ import {
 } from "./conversation";
 import {
   injectKiroThinkingTags,
+  kiroEmulatesUnsupportedEffort,
   kiroNativeEffortField,
   kiroReasoningContent,
   KIRO_NATIVE_EFFORTS,
@@ -199,8 +200,9 @@ export function buildKiroPayload(
     : undefined;
   // A tool-free structured-output turn advertises only its output channel. The catalog nudge is a
   // work-tool contract (shell, file search, result counting) and would describe tools that do not
-  // exist, so it is reserved for turns that carry real tools.
-  const toolCatalogNudge = structuredOutput && ordinaryTools.length === 0
+  // exist, so it is reserved for turns that carry real tools. Claude Code and Claude Desktop send
+  // their own tool rules with the full catalog, so the Codex-oriented nudge only repeats it.
+  const toolCatalogNudge = (structuredOutput && ordinaryTools.length === 0) || parsed._anthropicInbound
     ? undefined
     : buildNonOpenAIToolCatalogNudgeFromNames(
       kiroToolWireNames(kiroTools),
@@ -445,6 +447,10 @@ export function buildKiroPayload(
   const history = turns.map(toEntry);
   const currentEntry = toEntry(currentTurn);
   const currentUim = currentEntry.userInputMessage!;
+  // Cache the conversation prefix up to this turn. Kiro meters uncached input as a full prompt
+  // read, so omitting the point made every turn of a long conversation re-bill the whole
+  // context; the adapters already read back the resulting cacheRead/cacheWrite token counts.
+  currentUim.cachePoint = { type: "default" };
 
   if (systemPrefix) {
     const firstUser = history.find(e => e.userInputMessage)?.userInputMessage;
@@ -483,10 +489,11 @@ export function buildKiroPayload(
       ...(history.length > 0 ? { history } : {}),
     },
   };
-  const effort = parsed.options.reasoning;
   const effortField = kiroNativeEffortField(parsed.modelId);
+  const effort = effortField && parsed.options.reasoning === "ultra" && KIRO_NATIVE_EFFORTS.includes("max")
+    ? "max" : parsed.options.reasoning;
   if (effortField && effort && effort !== "none") {
-    if (!KIRO_NATIVE_EFFORTS.includes(effort)) {
+    if (!KIRO_NATIVE_EFFORTS.includes(effort) && !kiroEmulatesUnsupportedEffort(parsed.modelId, effort)) {
       throw new Error(`Kiro ${normalizeKiroModelId(parsed.modelId)} does not support reasoning effort ${JSON.stringify(effort)}`);
     }
     // Model eligibility still owns unsupported-effort validation above; wire eligibility

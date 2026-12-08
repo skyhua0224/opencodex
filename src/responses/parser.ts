@@ -12,7 +12,7 @@ import type {
   OcxToolCall,
   OcxReasoningReplayScopeRef,
 } from "../types";
-import { createToolChoiceResolver, namespacedToolName } from "../types";
+import { namespacedToolName } from "../types";
 import { responsesRequestSchema } from "./schema";
 import { providerMetadataFromResponsesFunctionCall } from "./provider-opaque-metadata";
 import { lookupReplayThoughtSignature } from "./thought-signature-replay";
@@ -27,7 +27,7 @@ import { buildImageTool, extractHostedImageGeneration, IMAGE_GEN_TOOL_NAME } fro
 import { toolSearchDescription, toolSearchParameters } from "./tool-search-compat";
 
 import { isObj, inputContentParts, outputTextOf, outputToToolResultContent, toolOutputContainsEncryptedContent } from "./parser-content";
-import { mapToolChoice, buildTools, customToolNamespaces } from "./parser-tools";
+import { mapToolChoice, buildTools, customToolNamespaces, explicitToolChoices } from "./parser-tools";
 import { parseTextFormat } from "./parser-text-format";
 import { externalTaskInputContent } from "./task-input";
 import { normalizeVisualizationContext } from "./visualization-directives";
@@ -217,6 +217,107 @@ function nameDestinationContent(
   return changed ? parts : content;
 }
 
+function appendShellPiece(pieces: string[], piece: string): void {
+  if (piece.length === 0) return;
+  if (pieces.length > 0 && !pieces[pieces.length - 1]!.endsWith("\n")) pieces.push("\n");
+  pieces.push(piece);
+}
+
+/** One hosted shell chunk: stdout, stderr, then exit code or timeout. */
+function shellChunkText(chunk: Record<string, unknown>): string {
+  const pieces: string[] = [];
+  if (typeof chunk.stdout === "string") appendShellPiece(pieces, chunk.stdout);
+  if (typeof chunk.stderr === "string") appendShellPiece(pieces, chunk.stderr);
+  const outcome = chunk.outcome;
+  if (isObj(outcome)) {
+    if (outcome.type === "timeout") appendShellPiece(pieces, "[timeout]");
+    else if (outcome.type === "exit" && typeof outcome.exit_code === "number") appendShellPiece(pieces, `[exit ${outcome.exit_code}]`);
+  }
+  return pieces.join("");
+}
+
+/**
+ * Hosted `shell_call_output.output` is an array of `{stdout, stderr, outcome}` chunks.
+ * Content-part arrays and plain strings stay on the shared tool-result helper.
+ */
+function shellCallOutputContent(output: string | unknown[] | undefined): string | OcxContentPart[] {
+  if (!Array.isArray(output)) return outputToToolResultContent(output);
+  const chunks: string[] = [];
+  let structured = false;
+  for (const raw of output) {
+    if (!isObj(raw)) continue;
+    if (!("stdout" in raw) && !("stderr" in raw) && !("outcome" in raw)) continue;
+    structured = true;
+    const text = shellChunkText(raw);
+    if (text.length > 0) chunks.push(text);
+  }
+  return structured ? chunks.join("\n") : outputToToolResultContent(output);
+}
+
+/**
+ * Lower shell replay output to assistant-valid text parts when folding into an open tool
+ * batch; assistant messages accept text, thinking, and tool calls, never media parts.
+ */
+function assistantReplayTextParts(content: string | OcxContentPart[]): OcxTextContent[] {
+  if (typeof content === "string") return content.length > 0 ? [{ type: "text", text: content }] : [];
+  return content.map((part): OcxTextContent => {
+    switch (part.type) {
+      case "text":
+        return part;
+      case "audio":
+        return { type: "text", text: part.text };
+      case "image":
+        return { type: "text", text: "[image]" };
+      case "video":
+        return { type: "text", text: "[video]" };
+      case "document":
+        return { type: "text", text: part.filename ? `[document: ${part.filename}]` : "[document]" };
+      default: {
+        const exhaustive: never = part;
+        return exhaustive;
+      }
+    }
+  });
+}
+
+type ShellReplay = "function" | "custom" | "text";
+
+function namedShellKind(tool: unknown): Exclude<ShellReplay, "text"> | undefined {
+  if (!isObj(tool)) return undefined;
+  if (tool.type === "function" && (tool.name === "shell" || (isObj(tool.function) && tool.function.name === "shell"))) return "function";
+  if (tool.type === "custom" && tool.name === "shell") return "custom";
+  return undefined;
+}
+
+/** Function wins over custom. Hosted `{type:"shell"}` is not callable on a translated route. */
+function shellReplayKind(tools: unknown): ShellReplay {
+  if (!Array.isArray(tools)) return "text";
+  let custom = false;
+  const consider = (tool: unknown): boolean => {
+    const kind = namedShellKind(tool);
+    if (kind === "function") return true;
+    if (kind === "custom") custom = true;
+    if (isObj(tool) && tool.type === "namespace" && tool.name === "functions" && Array.isArray(tool.tools)) {
+      for (const inner of tool.tools) if (consider(inner)) return true;
+    }
+    return false;
+  };
+  for (const tool of tools) if (consider(tool)) return "function";
+  return custom ? "custom" : "text";
+}
+
+function shellCatalog(bodyTools: unknown, items: unknown): unknown[] {
+  const catalog: unknown[] = Array.isArray(bodyTools) ? [...bodyTools] : [];
+  if (!Array.isArray(items)) return catalog;
+  for (const item of items) {
+    if (!isObj(item)) continue;
+    if ((item.type === "additional_tools" || item.type === "tool_search_output") && Array.isArray(item.tools)) {
+      catalog.push(...item.tools);
+    }
+  }
+  return catalog;
+}
+
 /**
  * Validate a Responses body and normalize its tools, options and conversation.
  * Restores signed or opaque reasoning from replayed items; late signatures require
@@ -247,6 +348,7 @@ export function parseRequest(
   // With search declared, replayed hosted cells become web_search call/output pairs (#7269).
   const webSearchReplay = webSearch && Array.isArray(data.input) ? rewriteReplayedWebSearchCells(data.input) : undefined;
   const systemPrompt: string[] = [];
+  const proxySystemPrompt: NonNullable<OcxContext["proxySystemPrompt"]> = [];
   // Responses reasoning siblings belong to the following assistant, including across call items.
   // Keep them off the message list until that assistant arrives; turn boundaries clear the array.
   const pendingReasoning: Array<{ part: OcxThinkingContent; envelopeSigned: boolean }> = [];
@@ -260,6 +362,17 @@ export function parseRequest(
       pendingReasoning.length = 0;
     }
     return holder;
+  };
+  // Hosted-shell text must stay on the assistant side of an unfinished tool batch.
+  // Count normalized calls and results, since not every wire item produces a message.
+  let pendingToolCalls = 0;
+  const appendToolCall = (call: OcxToolCall) => {
+    assistantHolderWithReasoning().content.push(call);
+    pendingToolCalls++;
+  };
+  const appendNonAssistant = (message: Exclude<OcxMessage, OcxAssistantMessage>) => {
+    messages.push(message);
+    pendingToolCalls = message.role === "toolResult" ? Math.max(0, pendingToolCalls - 1) : 0;
   };
   const preservePendingReplay = () => {
     const replay = pendingReasoning.filter(entry => entry.envelopeSigned || entry.part.redacted?.length);
@@ -276,23 +389,36 @@ export function parseRequest(
   let decodedCheckpoint = false;
   let contextCompactionBoundary = false;
   let continuationConversationMessageIndex: number | undefined;
+  let replayedContextMessageCount: number | undefined;
 
   if (typeof data.instructions === "string" && data.instructions.length > 0) {
     // #5217: this is the stored session instruction block. A sub-agent spawned on a DIFFERENT model
     // receives the parent's copy verbatim, so the identity sentence inside it names the parent
     // unless it is renamed here, where the destination model is known.
     systemPrompt.push(nameDestinationText(data.instructions, data.model));
+    // The plaintext checkpoint framer can append the note to the caller's instructions.
+    // Keep that block intact for other adapters and record only the suffix the proxy added.
+    if (data.instructions !== parsed.data.instructions) {
+      const callerLength = parsed.data.instructions?.trim() ? parsed.data.instructions.length : 0;
+      proxySystemPrompt.push({ blockIndex: 0, suffix: data.instructions.slice(callerLength) });
+    }
   }
 
   if (typeof data.input === "string") {
     if (data.previous_response_id) continuationConversationMessageIndex = messages.length;
-    messages.push({ role: "user", content: data.input, timestamp: now });
+    appendNonAssistant({ role: "user", content: data.input, timestamp: now });
   } else if (data.input) {
     const inputItems = (webSearchReplay?.items ?? data.input) as typeof data.input;
+    const shellReplay = shellReplayKind(shellCatalog(data.tools, inputItems));
     for (let itemIndex = 0; itemIndex < inputItems.length; itemIndex++) {
       const item = inputItems[itemIndex];
       // Boundaries are measured on the caller's input, before any replayed-search rewrite.
       const inputIndex = webSearchReplay?.sourceIndexes[itemIndex] ?? itemIndex;
+      // Fresh tool results belong to the input delta even when they precede the point where
+      // developer guidance can be inserted. Keep those two positions independent.
+      if (replayedInputPrefixLength > 0 && replayedContextMessageCount === undefined && inputIndex >= replayedInputPrefixLength) {
+        replayedContextMessageCount = messages.length;
+      }
       if (itemIndex > 0 && isAnthropicProgressMirror(item, anthropicProgressEnvelope(inputItems[itemIndex - 1]))) continue;
       const effectiveType = (item as { type?: string }).type ?? ("role" in item ? "message" : undefined);
       const itemRole = (item as { role?: string }).role;
@@ -358,11 +484,11 @@ export function parseRequest(
         if (typeof encrypted === "string" && encrypted.startsWith(RETAINED_COMPACTION_PREFIX)) {
           const retained = decodeRetainedCompaction(encrypted);
           if (!retained) throw new Error("Invalid OpenCodex retained compaction envelope");
-          messages.push({ role: "user", content: `${SUMMARY_PREFIX}\n\n${retained.summary}`, timestamp: now });
-          messages.push(...retained.reasoning.map(content => ({ role: "user" as const, content, timestamp: now })));
+          appendNonAssistant({ role: "user", content: `${SUMMARY_PREFIX}\n\n${retained.summary}`, timestamp: now });
+          for (const content of retained.reasoning) appendNonAssistant({ role: "user", content, timestamp: now });
           continue;
         }
-        messages.push({
+        appendNonAssistant({
           role: "user",
           content: compactionItemToText(typeof encrypted === "string" ? encrypted : undefined),
           timestamp: now,
@@ -388,7 +514,7 @@ export function parseRequest(
         // Preserve it as a user-role turn so signed Anthropic thinking blocks
         // on either side are never merged into one modified assistant response.
         pendingReasoning.length = 0;
-        messages.push({
+        appendNonAssistant({
           role: "user",
           content: hasContent ? content : "(sub-agent message received)",
           timestamp: now,
@@ -416,7 +542,7 @@ export function parseRequest(
           case "developer": {
             pendingReasoning.length = 0;
             const content = inputContentParts(msg.content);
-            messages.push({
+            appendNonAssistant({
               role: msg.role,
               // #5217: Codex replays the PARENT session's instruction block as the worker's
               // developer message, so a sub-agent on another model inherits an identity sentence
@@ -534,7 +660,7 @@ export function parseRequest(
             ? replayThoughtSignatureMetadata(call.call_id, replayCacheScope)
             : undefined);
         if (providerMetadata) toolCall.providerMetadata = providerMetadata;
-        assistantHolderWithReasoning().content.push(toolCall);
+        appendToolCall(toolCall);
         continue;
       }
 
@@ -552,24 +678,52 @@ export function parseRequest(
           ...(customNamespace ? { namespace: customNamespace } : {}),
           ...(remembered ? { providerMetadata: remembered } : {}),
         };
-        assistantHolderWithReasoning().content.push(toolCall);
+        appendToolCall(toolCall);
         continue;
       }
 
       if (effectiveType === "local_shell_call") {
-        // codex-rs LocalShellCall replay: pair it as an assistant toolCall so the subsequent
-        // function_call_output (same call_id) doesn't become an orphaned tool result.
-        const call = item as { id?: string; call_id?: string; action?: { type?: string; command?: string[] } };
+        // codex-rs local shell replays through function_call_output and action.command.
+        const call = item as {
+          id?: string;
+          call_id?: string;
+          action?: { type?: string; command?: string[] };
+        };
         const callId = call.call_id ?? call.id;
         if (callId) {
           const command = Array.isArray(call.action?.command) ? call.action.command : [];
           const remembered = replayThoughtSignatureMetadata(callId, replayCacheScope);
-          assistantHolderWithReasoning().content.push({
+          appendToolCall({
             type: "toolCall", id: callId, name: "shell",
             arguments: command.length > 0 ? { command } : {},
             ...(remembered ? { providerMetadata: remembered } : {}),
           });
         }
+        continue;
+      }
+
+      if (effectiveType === "shell_call") {
+        // Hosted shell uses action.commands. A translated route only keeps it as a tool call
+        // when a callable shell tool is declared; otherwise Anthropic rejects the tool_use.
+        const call = item as { id?: string; call_id?: string; action?: { command?: unknown; commands?: unknown } };
+        const callId = call.call_id ?? call.id;
+        const listed = Array.isArray(call.action?.commands)
+          ? call.action.commands
+          : Array.isArray(call.action?.command) ? call.action.command : [];
+        if (shellReplay !== "text" && callId) {
+          const commandText = listed.filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
+          const remembered = replayThoughtSignatureMetadata(callId, replayCacheScope);
+          appendToolCall({
+            type: "toolCall", id: callId, name: "shell",
+            arguments: shellReplay === "custom" ? { input: commandText } : (listed.length > 0 ? { command: listed } : {}),
+            ...(shellReplay === "custom" ? { customWireName: "shell" } : {}),
+            ...(remembered ? { providerMetadata: remembered } : {}),
+          });
+          continue;
+        }
+        const text = listed.filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
+        if (text.length > 0) assistantHolderWithReasoning().content.push({ type: "text", text });
+        else if (pendingReasoning.length > 0) assistantHolderWithReasoning();
         continue;
       }
 
@@ -587,7 +741,7 @@ export function parseRequest(
         const call = item as { id?: string; call_id?: string; arguments?: unknown };
         const callId = call.call_id ?? call.id ?? "";
         const remembered = callId ? replayThoughtSignatureMetadata(callId, replayCacheScope) : undefined;
-        assistantHolderWithReasoning().content.push({
+        appendToolCall({
           type: "toolCall", id: callId, name: "tool_search",
           arguments: isObj(call.arguments) ? call.arguments : {},
           ...(remembered ? { providerMetadata: remembered } : {}),
@@ -614,7 +768,7 @@ export function parseRequest(
           }
         }
         const failed = typeof out.status === "string" && out.status !== "completed" && out.status !== "success";
-        messages.push({
+        appendNonAssistant({
           role: "toolResult", toolCallId: out.call_id ?? "", toolName: "tool_search",
           content: failed && wireNames.length === 0
             ? `Tool search failed (status: ${out.status}).`
@@ -626,20 +780,51 @@ export function parseRequest(
         continue;
       }
 
-      if (effectiveType === "function_call_output") {
+      if (effectiveType === "function_call_output" || effectiveType === "shell_call_output" || effectiveType === "local_shell_call_output") {
+        if (effectiveType === "shell_call_output" && shellReplay === "text") {
+          pendingReasoning.length = 0;
+          const content = shellCallOutputContent((item as { output?: string | unknown[] }).output);
+          if (content.length > 0 && pendingToolCalls > 0) {
+            assistantHolderWithReasoning().content.push(...assistantReplayTextParts(content));
+          } else if (content.length > 0) {
+            appendNonAssistant({ role: "user", content, timestamp: now });
+          }
+          continue;
+        }
         if (externalTaskInput !== undefined) {
           pendingReasoning.length = 0;
-          messages.push({ role: "user", content: externalTaskInput, timestamp: now });
+          appendNonAssistant({ role: "user", content: externalTaskInput, timestamp: now });
           continue;
         }
         const output = item as { call_id: string; output?: string | unknown[] };
+        if (effectiveType === "local_shell_call_output") {
+          const callId = typeof output.call_id === "string" ? output.call_id : "";
+          // Strict translated routes reject a tool result with no issued call. The same
+          // request used to skip this item, so keep the text as a user message instead.
+          if (!findToolById(messages, callId).name) {
+            pendingReasoning.length = 0;
+            const rendered = outputToToolResultContent(output.output);
+            const label = `[tool output for ${callId || "unknown call"}]`;
+            appendNonAssistant({
+              role: "user",
+              content: typeof rendered === "string"
+                ? (rendered.length > 0 ? label + "\n" + rendered : label)
+                : [{ type: "text", text: label }, ...rendered],
+              timestamp: now,
+            });
+            continue;
+          }
+        }
         attachPendingReasoningToCallOwner(messages, output.call_id, pendingReasoning);
         pendingReasoning.length = 0;
         const toolInfo = findToolById(messages, output.call_id);
-        messages.push({
+        appendNonAssistant({
           role: "toolResult", toolCallId: output.call_id,
           toolName: toolInfo.name, toolNamespace: toolInfo.namespace,
-          content: outputToToolResultContent(output.output), isError: false, timestamp: now,
+          content: effectiveType === "shell_call_output"
+            ? shellCallOutputContent(output.output)
+            : outputToToolResultContent(output.output),
+          isError: false, timestamp: now,
           ...(toolOutputContainsEncryptedContent(output.output) ? { containsEncryptedContent: true } : {}),
         });
         continue;
@@ -650,7 +835,7 @@ export function parseRequest(
         attachPendingReasoningToCallOwner(messages, output.call_id, pendingReasoning);
         pendingReasoning.length = 0;
         const toolInfo = findToolById(messages, output.call_id);
-        messages.push({
+        appendNonAssistant({
           role: "toolResult", toolCallId: output.call_id,
           toolName: toolInfo.name, toolNamespace: toolInfo.namespace,
           // Same payload shape as function_call_output (codex-rs FunctionCallOutputPayload):
@@ -692,30 +877,25 @@ export function parseRequest(
   // #6764: the decoded checkpoint is ordinary user text on this route. Say in the system prompt
   // what it is, so a retained earlier request that it reports as completed is not repeated.
   // A compaction request is a summarizer turn and must not be told to continue.
-  if (decodedCheckpoint && !compactionRequest) systemPrompt.push(CHECKPOINT_CONTINUATION_NOTE);
+  if (decodedCheckpoint && !compactionRequest) {
+    proxySystemPrompt.push({ blockIndex: systemPrompt.length, suffix: CHECKPOINT_CONTINUATION_NOTE });
+    systemPrompt.push(CHECKPOINT_CONTINUATION_NOTE);
+  }
   const context: OcxContext = {
     ...(systemPrompt.length > 0 ? { systemPrompt } : {}),
+    ...(proxySystemPrompt.length > 0 ? { proxySystemPrompt } : {}),
     messages,
     ...(mergedTools.length > 0 ? { tools: mergedTools } : {}),
   };
 
-  const options: OcxRequestOptions = {};
+  const options: OcxRequestOptions = explicitToolChoices(data.tool_choice, mergedTools);
   if (data.max_output_tokens !== undefined) options.maxOutputTokens = data.max_output_tokens;
   if (data.temperature !== undefined) options.temperature = data.temperature;
   if (data.top_p !== undefined) options.topP = data.top_p;
   if (data.stop !== undefined && data.stop !== null) {
     options.stopSequences = typeof data.stop === "string" ? [data.stop] : data.stop;
   }
-  const tc = mapToolChoice(data.tool_choice);
-  if (tc && typeof tc === "object") {
-    const selectors = "allowedTools" in tc ? tc.allowedTools : [tc.name];
-    const resolver = createToolChoiceResolver(mergedTools);
-    for (const selector of selectors) {
-      if (resolver.candidateCount(selector) > 1) {
-        throw new Error(`ambiguous tool_choice name: ${selector}`);
-      }
-    }
-  }
+  const tc = mapToolChoice(data.tool_choice, mergedTools);
   if (tc !== undefined) options.toolChoice = tc;
   if (data.parallel_tool_calls !== undefined) options.parallelToolCalls = data.parallel_tool_calls;
   // Upstream codex-rs converts "ultra" to "max" at the inference boundary (core/src/client.rs
@@ -755,7 +935,10 @@ export function parseRequest(
     stream: data.stream === true,
     options,
     _rawBody: body,
-    ...(replayedInputPrefixLength > 0 ? { _replayPrefixLen: replayedInputPrefixLength } : {}),
+    ...(replayedInputPrefixLength > 0 ? {
+      _replayPrefixLen: replayedInputPrefixLength,
+      _currentInputMessageStart: replayedContextMessageCount ?? messages.length,
+    } : {}),
     ...(continuationConversationMessageIndex !== undefined
       ? { _continuationConversationMessageIndex: continuationConversationMessageIndex }
       : {}),
@@ -764,6 +947,7 @@ export function parseRequest(
     ...(imageGen ? { _imageGeneration: imageGen } : {}),
     ...(textFormat ? { _structuredOutput: true } : {}),
     ...(compactionRequest ? { _compactionRequest: true } : {}),
+    ...(compactionRequest && decodedCheckpoint ? { _summaryCheckpointNote: true } : {}),
     ...(contextCompactionBoundary ? { _contextCompactionBoundary: true } : {}),
   };
 }

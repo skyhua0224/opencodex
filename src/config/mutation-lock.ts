@@ -23,6 +23,15 @@ import type {
 
 const CONFIG_MUTATION_DB_FILENAME = "config-mutation.sqlite";
 const CONFIG_MUTATION_DB_SIDECARS = ["-journal", "-wal", "-shm"] as const;
+/**
+ * How long COMMIT may wait for readers that already hold a SHARED lock. Acquisition stays at
+ * busy_timeout=0 so a competing writer still fails at once. Once this connection holds RESERVED, no
+ * other writer can enter, and the PENDING lock COMMIT takes stops new readers, so this bounds a
+ * wait for in-flight reads only (an observer, or a loser's BEGIN IMMEDIATE probing the file).
+ * Without it a transient read made COMMIT fail with SQLITE_BUSY after fn() had already applied its
+ * effects, and a won claim was reported as lost.
+ */
+const CONFIG_MUTATION_COMMIT_WAIT_MS = 2_000;
 let warnedConfigMutationDirectoryAcl = false;
 
 export class ConfigMutationLockError extends Error {
@@ -38,12 +47,14 @@ function configMutationDatabasePath(dir: string = getConfigDir()): string {
   // First statement on purpose: a rejected mutation must leave nothing behind, not a
   // freshly created/chmod'd directory or database. See src/lib/test-home-guard.ts.
   assertNotRealHomeUnderTest(dir);
+  const windowsAcl = windowsSecretAclApplies();
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-  } else {
+  } else if (!windowsAcl) {
     try { chmodSync(dir, 0o700); } catch { /* best-effort on existing dir */ }
   }
-  if (windowsSecretAclApplies()) {
+  // Windows chmod does not set a DACL and can invalidate its freshness memo.
+  if (windowsAcl) {
     try {
       // Distinct timeout memo from management-token directory harden: a required
       // management-dir timeout must not poison config mutation on the same home
@@ -115,9 +126,12 @@ export function withConfigMutationLockSync<T>(fn: () => T, dir?: string): T {
   let transactionOpen = false;
   try {
     database = new Database(path, { create: true });
-    try { chmodSync(path, 0o600); } catch { /* platform may ignore chmod */ }
+    if (!windowsSecretAclApplies()) {
+      try { chmodSync(path, 0o600); } catch { /* platform may ignore chmod */ }
+    }
     database.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
     transactionOpen = true;
+    database.exec(`PRAGMA busy_timeout = ${CONFIG_MUTATION_COMMIT_WAIT_MS}`);
     initializeConfigGeneration(database);
   } catch (cause) {
     if (transactionOpen) {

@@ -12,6 +12,7 @@
 @import "./styles/provider-workspace-shell.css";
 @import "./styles/provider-workspace-settings.css";
 @import "./styles/login-url-block.css";
+@import "./styles/oauth-tos-danger.css";
 @import "./styles/provider-overview-dashboard.css";
 @import "./styles-combos-workspace.css";
 @import "./styles-models-workspace.css";
@@ -2015,6 +2016,7 @@ table.logs-table {
    "reasoning_effort=high" caption sitting under the provider name). Clip at the cell so an
    overlong value truncates inside its own column instead. */
 .logs-table tbody td { overflow: hidden; }
+.logs-table tbody td:first-child { overflow: visible; }
 .log-reasoning-cell { overflow-wrap: anywhere; }
 .log-status-cell { display: inline-flex; flex-direction: column; align-items: flex-start; gap: var(--space-0-5); min-width: 7ch; line-height: var(--leading-tight); }
 .log-detail-btn {

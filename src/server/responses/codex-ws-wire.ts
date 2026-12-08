@@ -10,6 +10,7 @@ import { isRateLimitOrQuotaFailureMessage, recognizedUpstreamError } from "../..
 import type { RequestFailureCause, RequestFailureStage } from "../../lib/request-failure-model";
 import { packageVersion } from "../../lib/package-version";
 import { registerProviderResponseProvenance } from "../../providers/request-pacing";
+import { markAuthoritativePreOutputRefusal } from "../../lib/upstream-retry";
 // If the 101 never arrives (network black hole), give SSE a chance well before
 // the caller's connect timeout (default 200s) would fire.
 export const UPGRADE_DEADLINE_MS = 10_000;
@@ -193,10 +194,27 @@ function plainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** An absent or empty `output` array; anything else may already be visible to the client. */
-function emptyOutput(response: Record<string, unknown>): boolean {
-  const output = response.output;
-  return output === undefined || (Array.isArray(output) && output.length === 0);
+const CODEX_WS_OUTPUT_FIELDS = [
+  "item", "items", "delta", "part", "content", "output_text", "arguments", "input", "refusal",
+  "annotated_text", "annotation", "annotations", "logprobs", "summary", "encrypted_content",
+  "audio", "transcript", "partial_image_b64",
+] as const;
+
+function hasNoOutputFields(record: Record<string, unknown>): boolean {
+  const { output } = record;
+  return (output === undefined || (Array.isArray(output) && output.length === 0))
+    && !CODEX_WS_OUTPUT_FIELDS.some(field => Object.hasOwn(record, field));
+}
+
+/** Check the wire event and its optional response snapshot before withholding either from the client. */
+function codexWsFrameHasNoOutput(payload: Record<string, unknown>): boolean {
+  if (!hasNoOutputFields(payload) || Object.hasOwn(payload, "text")) return false;
+  const { response } = payload;
+  if (response === undefined) return true;
+  if (!plainRecord(response) || !hasNoOutputFields(response)) return false;
+  // A snapshot's text configuration is request metadata. Event text and other text shapes may be output.
+  const { text } = response;
+  return text == null || (plainRecord(text) && Object.keys(text).every(key => key === "format" || key === "verbosity"));
 }
 
 /**
@@ -222,37 +240,76 @@ export interface CodexWsPreOutputRefusalHold {
  * earlier than this, so ending every hold by half of it means a held turn always commits well before
  * that deadline could abort it, however late the first lifecycle frame arrives.
  */
-export function codexWsPreOutputRefusalHold(connectMs: number, now = Date.now()): CodexWsPreOutputRefusalHold {
+export function codexWsPreOutputRefusalHold(
+  connectMs: number,
+  now = Date.now(),
+  maxMs = CODEX_WS_PRE_OUTPUT_REFUSAL_HOLD_MAX_MS,
+): CodexWsPreOutputRefusalHold {
   const half = Math.max(0, Math.floor(connectMs / 2));
-  return { maxMs: Math.min(CODEX_WS_PRE_OUTPUT_REFUSAL_HOLD_MAX_MS, half), until: now + half };
+  return { maxMs: Math.min(maxMs, half), until: now + half };
+}
+
+/** Only an absent mark or boolean false permits replay, on both the event and its snapshot. */
+export function responsesFrameIsReplayUnsafe(payload: Record<string, unknown>): boolean {
+  const marked = (frame: Record<string, unknown>) => Object.hasOwn(frame, "replayUnsafe") && frame.replayUnsafe !== false;
+  return marked(payload) || (plainRecord(payload.response) && marked(payload.response));
+}
+
+/** The newly admitted lane must have a bounded, printable identifier. */
+export function codexWsValidRefusalLaneId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= 512
+    && !/[\u0000-\u0020\u007f]/.test(value);
+}
+
+/** A nested lane alias cannot contradict or substitute for the top-level lane. */
+export function codexWsFrameHasValidStreamId(payload: Record<string, unknown>): boolean {
+  const lane = payload.stream_id;
+  const nested = plainRecord(payload.response) ? payload.response.stream_id : undefined;
+  if (nested !== undefined && (!codexWsValidRefusalLaneId(lane) || nested !== lane)) return false;
+  return lane === undefined || codexWsValidRefusalLaneId(lane);
 }
 
 /**
  * A lifecycle frame that commits nothing the client could see or act on (#6969): created,
  * in-progress or queued, carrying a response object whose output is absent or empty, or the
- * heartbeat that only keeps the connection alive. A snapshot with any output item,
- * an unknown event, or a frame addressed to another stream is not one.
+ * heartbeat that only keeps the connection alive. Output at either level commits the frame.
  *
  * A heartbeat qualifies only while it carries no output, no field this contract does not know, and
- * at most its numeric sequence marker. A replay-unsafe mark already ran a side effect and is never
- * held; only an absent mark or the boolean false proves there was none, so any other value fails
- * closed rather than trusting a malformed type.
+ * at most its numeric sequence marker.
  */
 export function isEmptyCodexWsLifecycleEvent(payload: Record<string, unknown>): boolean {
-  if (payload.stream_id !== undefined) return false;
+  if (!codexWsFrameHasValidStreamId(payload) || responsesFrameIsReplayUnsafe(payload) || !codexWsFrameHasNoOutput(payload)) return false;
   if (payload.type === "response.heartbeat") {
-    if ((Object.hasOwn(payload, "replayUnsafe") && payload.replayUnsafe !== false)
-      || Object.keys(payload).some(key =>
-      key !== "type" && key !== "response" && key !== "replayUnsafe" && key !== "sequence_number")) return false;
+    if (Object.keys(payload).some(key =>
+      key !== "type" && key !== "response" && key !== "replayUnsafe" && key !== "sequence_number" && key !== "stream_id")) return false;
     if (payload.sequence_number !== undefined
       && !(typeof payload.sequence_number === "number" && Number.isSafeInteger(payload.sequence_number)
         && payload.sequence_number >= 0)) return false;
-    return payload.response === undefined
-      || (plainRecord(payload.response) && emptyOutput(payload.response));
+    return true;
   }
   if (payload.type !== "response.created" && payload.type !== "response.in_progress"
     && payload.type !== "response.queued") return false;
-  return plainRecord(payload.response) && emptyOutput(payload.response);
+  return plainRecord(payload.response);
+}
+
+/**
+ * A metadata notice that commits nothing the client could see or act on: the Responses
+ * `response.metadata` event with no response snapshot, whose only companions are its response
+ * id, sequence marker, lane and the metadata record itself. Upstream sends it ahead of a
+ * capacity refusal (#6969); held like an empty lifecycle frame it keeps the refusal replayable.
+ * A snapshot, output, a side-effect mark or any field this contract does not know commits.
+ */
+export function isCodexWsMetadataNotice(payload: Record<string, unknown>): boolean {
+  if (payload.type !== "response.metadata" || payload.response !== undefined || !plainRecord(payload.metadata)) return false;
+  if (Object.keys(payload).some(key => key !== "type" && key !== "sequence_number" && key !== "response_id"
+    && key !== "metadata" && key !== "stream_id" && key !== "replayUnsafe")) return false;
+  if (payload.sequence_number !== undefined
+    && !(typeof payload.sequence_number === "number" && Number.isSafeInteger(payload.sequence_number)
+      && payload.sequence_number >= 0)) return false;
+  if (payload.response_id !== undefined && typeof payload.response_id !== "string") return false;
+  if (!codexWsFrameHasValidStreamId(payload) || responsesFrameIsReplayUnsafe(payload)) return false;
+  return codexWsFrameHasNoOutput(payload) && hasNoOutputFields(payload.metadata)
+    && !Object.hasOwn(payload.metadata, "text") && !responsesFrameIsReplayUnsafe(payload.metadata);
 }
 
 const QUOTA_REFUSAL_IDENTITIES: ReadonlySet<string> = new Set(["usage_limit_reached", "usage_not_included"]);
@@ -267,20 +324,26 @@ function quotaRefusalIdentity(value: string): boolean {
  * The status of an authoritative upstream refusal that ended a turn before any output (#6969),
  * or undefined.
  *
- * Only structured evidence counts: a bare `error` frame's single wrapper status (the alias the
- * native client turns into an HTTP error of that status, see {@link codexWsWrapperStatus}), or,
- * with no wrapper alias at all, the recognized overload class; and a `response.failed` with an
- * empty output whose error is the recognized overload class. The status must be a transient
+ * Only structured evidence counts. Both the frame and its snapshot must be output-free. A bare
+ * `error` requires a single wrapper status (see {@link codexWsWrapperStatus}) or, with no wrapper
+ * alias at all, the recognized overload class. A `response.failed` requires the recognized
+ * overload class. The status must be a transient
  * gateway status. Message wording never authorizes anything here; it can only veto, so a 5xx whose
  * error names quota or a rate limit keeps the routing it has today.
  */
 export function codexWsPreOutputRefusalStatus(payload: Record<string, unknown>): number | undefined {
-  if (payload.stream_id !== undefined) return undefined;
+  if (!codexWsFrameHasValidStreamId(payload) || responsesFrameIsReplayUnsafe(payload) || !codexWsFrameHasNoOutput(payload)) return undefined;
   let error: unknown;
   let status: number | undefined;
   if (payload.type === "error") {
     error = payload.error;
+    // The Responses error event also has a flat wire form (type:error, code, message).
+    // Only the exact capacity identity can add replay authority in that form.
+    if (error === undefined && payload.code === "server_is_overloaded") {
+      error = { code: payload.code, message: payload.message, type: "server_error" };
+    }
     if (error !== undefined && !plainRecord(error)) return undefined;
+    if (plainRecord(error) && payload.code !== undefined && payload.code !== error.code) return undefined;
     const statedAlias = Object.hasOwn(payload, "status") || Object.hasOwn(payload, "status_code");
     status = codexWsWrapperStatus(payload);
     // A malformed or doubled alias is not evidence of anything.
@@ -288,7 +351,7 @@ export function codexWsPreOutputRefusalStatus(payload: Record<string, unknown>):
     if (status === undefined && plainRecord(error)) status = recognizedUpstreamError(error)?.httpStatus;
   } else if (payload.type === "response.failed") {
     const response = payload.response;
-    if (!plainRecord(response) || !emptyOutput(response)) return undefined;
+    if (!plainRecord(response)) return undefined;
     error = response.error;
     if (!plainRecord(error)) return undefined;
     status = recognizedUpstreamError(error)?.httpStatus;
@@ -296,6 +359,10 @@ export function codexWsPreOutputRefusalStatus(payload: Record<string, unknown>):
     return undefined;
   }
   if (status === undefined || !isTransientUpstreamStatus(status)) return undefined;
+  // A lane-tagged error adds a new replay authority only for the exact capacity refusal.
+  // Existing untagged transient refusals retain their previous policy.
+  if (payload.stream_id !== undefined
+    && (status !== 503 || !plainRecord(error) || error.code !== "server_is_overloaded")) return undefined;
   if (plainRecord(error)) {
     const { code, type, message } = error;
     if ([code, type, message].some(value => value != null && typeof value !== "string")) return undefined;
@@ -336,6 +403,7 @@ const preOutputRefusals = new WeakMap<Response, PreOutputRefusalRecord>();
  */
 export function markCodexWsPreOutputRefusal(projection: Response, restore: () => Response): void {
   preOutputRefusals.set(projection, { restore, outcomeRecorded: false });
+  markAuthoritativePreOutputRefusal(projection);
 }
 
 export function isCodexWsPreOutputRefusal(response: Response): boolean {
@@ -606,7 +674,10 @@ export type ResponsesWsRelayEvent = {
  * settle the turn and the socket close cannot be mistaken for a drop. Unknown
  * or missing status values fail closed instead of being reported as success.
  */
-export function normalizeResponsesWsRelayEvent(text: string): ResponsesWsRelayEvent | null {
+export function normalizeResponsesWsRelayEvent(
+  text: string,
+  observe?: (payload: Record<string, unknown>) => void,
+): ResponsesWsRelayEvent | null {
   let payload: unknown;
   try {
     payload = JSON.parse(text);
@@ -614,6 +685,7 @@ export function normalizeResponsesWsRelayEvent(text: string): ResponsesWsRelayEv
     return null;
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  observe?.(payload as Record<string, unknown>);
   const record = normalizeResponsesIncompleteReason(payload as Record<string, unknown>);
   if (typeof record.type !== "string") return null;
   // A native error may be pretty-printed JSON. SSE prefixes one data line;
@@ -689,4 +761,13 @@ export function codexWsCreateFrameExceedsLimit(
   if (frameText.length >= limitBytes) return true;
   if (frameText.length * 3 < limitBytes) return false;
   return Buffer.byteLength(frameText, "utf8") >= limitBytes;
+}
+
+/**
+ * True when the frame is strictly larger than the ceiling the connection advertised
+ * (`x-codex-websocket-max-message-bytes`), the comparison Codex itself makes before it sends
+ * (openai/codex ed7ca22bb6). No advertisement leaves only the static ceiling above.
+ */
+export function codexWsFrameExceedsAdvertisedLimit(frameText: string, advertisedBytes: number | undefined): boolean {
+  return advertisedBytes !== undefined && codexWsCreateFrameExceedsLimit(frameText, advertisedBytes + 1);
 }

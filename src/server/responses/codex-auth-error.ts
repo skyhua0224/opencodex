@@ -1,4 +1,5 @@
-import { markProxyError } from "../../lib/client-error-body";
+import { CodexDaybreakSelectionError } from "../../codex/daybreak-model-choice";
+import { markProxyError, markProxyQuotaExhaustion } from "../../lib/client-error-body";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
 import { formatErrorResponse } from "../../bridge";
 import {
@@ -83,13 +84,19 @@ export function mapCodexAuthContextErrorToResponse(
   if (error instanceof CodexInstallationIdUnavailableError) {
     return markProxyError(formatErrorResponse(503, "server_busy", error.message));
   }
+  if (error instanceof CodexDaybreakSelectionError) {
+    return markProxyError(formatErrorResponse(400, "invalid_request_error", error.message), "model_availability");
+  }
   if (error instanceof CodexAccountCooldownError) {
     const response = cooldownErrorResponse(error, options.now, options.accountSelector);
+    if (error instanceof CodexMainAccountCreditsOffError || error instanceof CodexPoolAccountCreditsOffError) {
+      return markProxyQuotaExhaustion(response);
+    }
     // Exact class only (#7850): main hard-lock, credit, Reserve, recovery-withheld and future
     // policy subclasses keep their own retry semantics, including in combo target cooldowns.
     const presentation = error instanceof CodexMainAccountHardLockError ? "hard_lock"
       : error instanceof CodexRecoveryWithheldError ? "recovery"
-      : error instanceof CodexMainAccountCreditsOffError || error instanceof CodexPoolAccountCreditsOffError || error instanceof CodexReserveUnavailableError ? undefined
+      : error instanceof CodexReserveUnavailableError ? undefined
       : options.accountSelector ? "cooldown_pinned" : "cooldown";
     return markProxyError(error.constructor === CodexAccountCooldownError ? markCodexAccountCooldownResponse(response) : response, presentation);
   }

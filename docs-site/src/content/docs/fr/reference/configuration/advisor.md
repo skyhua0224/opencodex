@@ -12,7 +12,25 @@ rien à déléguer, ne spawn rien et ne porte aucun identifiant de fournisseur.
 Cela se distingue de la surface des sous-agents (voir
 [Configuration des agents](/fr/reference/configuration/agents/)) : les sous-agents sont une
 délégation initiée par le worker via les outils de collaboration de Codex. Le conseiller est un
-sidecar côté proxy invisible du client — même un worker qui ne spawn jamais peut être conseillé.
+sidecar côté proxy invisible du client pour les workers routés — même un worker qui ne spawn jamais peut être conseillé.
+
+## Clients externes et contexte complet
+
+`autoMountMcp` est désactivé par défaut. Activez-le avec `ocx advisor set --auto-mount-mcp on` pour suivre les routes compatibles, ou choisissez les clients avec `--mcp-clients <ids>`. `auto` efface la liste explicite et `none` ne sélectionne aucun client. Les clients externes peuvent utiliser `consult_advisor` via `ocx advisor mcp`, ou démarrer avec `ocx advisor consult --question "..."` puis consulter le résultat avec `ocx advisor consult --consultation-id <id>`. Un consentement à jour est requis.
+
+`context` partage un contexte limité. `question-only` envoie uniquement la question et suspend les consultations automatiques. Pour joindre une transcription locale correspondante, l’opérateur doit utiliser le mode `full` et fournir `--task-id` en ligne de commande, ou bien `sessionId`, `taskId` ou un chemin autorisé dans `transcriptPath` via l’API de gestion. Avec MCP, les identifiants servent uniquement à appliquer le quota de consultations adaptatives. Avec MCP, placez les éléments utiles dans `question` en mode `question-only` et dans `context` en mode `context` ou `full`. Si la transcription est trouvée, son texte et les résultats des outils peuvent être envoyés au fournisseur du conseiller.
+
+`timeoutMs` mesure l’inactivité et les données reçues réinitialisent le délai. La limite totale est `max(4 × timeoutMs, 600000 ms)` ; la valeur par défaut est 600000 ms et le maximum configurable est 1800000 ms.
+
+## Question uniquement
+
+Pour réduire les entrées répétées, activez l’option correspondante dans la page Advisor ou exécutez :
+
+```sh
+ocx advisor set --context-mode question-only
+```
+
+Ce mode envoie uniquement une instruction fixe et la question du worker (2 000 caractères conservés, puis un avis de troncature). Aucun historique, tâche, résultat d’outil, catalogue, identité du worker ou preuve de réparation n’est ajouté. Le worker doit fournir les informations nécessaires. Les questions vides sont refusées sans appel au fournisseur. Les consultations automatiques preflight et adaptive sont suspendues ; le consentement et les limites existantes restent requis. Le mode par défaut `context` conserve le comportement décrit ci-dessous. `--context-mode context` le rétablit.
 
 ## Configuration
 
@@ -36,14 +54,15 @@ Sur la page **Advisor**, choisissez le modèle dans le catalogue. Le sélecteur 
 | `model?` | `string` | — | Le modèle expert. Toute chaîne de modèle acceptée par le routeur : modèle natif seul (`gpt-6-astra`), `provider/model` explicite (`anthropic/claude-sonnet-4-6`, `xai/grok-...`) ou modèle natif qualifié par compte. Inter-fournisseurs entièrement pris en charge. |
 | `effort?` | `string` | `"max"` | Intensité de raisonnement de l'appel conseiller (`low`–`ultra`). |
 | `policy?` | `"manual" \| "preflight" \| "adaptive"` | `"manual"` | Quand consulter le conseiller. |
+| `contextMode?` | `"context" \| "full" \| "question-only"` | `"context"` | Partage du contexte. `question-only` exige une question explicite du worker et suspend les consultations automatiques. |
 | `maxConsultationsPerTask?` | `integer` | `3` | Budget adaptatif par tâche (1 à 3 tentatives, appels manuels compris). |
-| `timeoutMs?` | `number` | `120000` | Délai de la consultation en boucle locale. |
+| `timeoutMs?` | `number` | `600000` | Délai de la consultation en boucle locale. |
 | `contextSharingConsent?` | `"v1"` | absent | Consentement de l'opérateur pour envoyer le contexte de la tâche au fournisseur conseiller configuré. Seul `"v1"` est courant. Une valeur absente, périmée ou autre n'autorise aucun envoi. `enabled: true` n'est pas ce consentement. |
 
 Gérez-le via la page **Advisor** du tableau de bord ou
 `ocx advisor status|on|off|set --model <model> --effort <effort> --policy <manual|preflight|adaptive>`.
 
-Sans consentement courant, `ocx advisor on` n'active pas le partage inter-fournisseurs : il affiche cette divulgation et s'arrête. `ocx advisor on --ack-context-sharing` et `ocx advisor consent` enregistrent `v1`. `ocx advisor consent --revoke` retire le consentement et arrête immédiatement l'envoi. `ocx advisor set` n'accorde pas le consentement. La case du tableau de bord n'est pas précochée.
+Sans consentement courant, `ocx advisor on` n'active pas le partage inter-fournisseurs : il affiche cette divulgation et s'arrête. `ocx advisor on --ack-context-sharing` et `ocx advisor consent` enregistrent `v1`. `ocx advisor consent --revoke` retire le consentement. Les consultations qui n'ont pas encore été envoyées sont bloquées, mais une consultation déjà envoyée ne peut pas être annulée, et le contexte déjà transmis hors du proxy ne peut pas être retiré. `ocx advisor set` n'accorde pas le consentement. La case du tableau de bord n'est pas précochée.
 
 ## Politiques
 
@@ -55,9 +74,7 @@ Sans consentement courant, `ocx advisor on` n'active pas le partage inter-fourni
   résultat d'outil après le dernier message utilisateur), le proxy consulte l'expert et injecte
   les conseils avant le prochain tour du worker — même si le worker n'appelle jamais l'outil. Le
   déclencheur est une approximation déterministe et documentée, pas un détecteur sémantique de
-  « modèle bloqué ». Une consultation tentée qui ÉCHOUE n'est pas traitée silencieusement comme
-  un conseil : la tâche réessaie après l'expiration de l'entrée d'échec du registre, afin qu'une
-  panne temporaire du conseiller ne rende pas la politique muette pour toujours.
+  « modèle bloqué ». En cas d’échec, le worker continue sa tâche. Le délai avant une nouvelle tentative dépend du type d’échec.
 
 ## Consentement
 
@@ -77,7 +94,7 @@ Une consultation peut envoyer :
 
 Le fournisseur conseiller configuré peut différer de celui du worker.
 
-Les consultations respectent à la fois la portée de modèles capturée de la clé d'API de l'appelant, son consentement aux combos payants et ses limites de repli par appareil, et les limites d'hôte de la propre clé d'admission d'Advisor : `OPENCODEX_API_AUTH_TOKEN` ou le fichier de jeton du service s'il est défini et accepté par ce proxy, sinon la première clé d'API configurée. L'ordre des clés ne compte que dans ce dernier cas : placez en premier une clé qui peut atteindre le modèle Advisor, sinon chaque consultation est indisponible. Lorsqu'un jeton d'environnement ou de service est défini, c'est lui qui contrôle la consultation. Ces règles s'appliquent aussi aux choix de combo, aux modèles de décision imbriqués et aux nouvelles tentatives. Une consultation qui ne peut pas les satisfaire renvoie au worker un avis d'indisponibilité.
+Les consultations respectent à la fois la portée de modèles capturée de la clé d'API de l'appelant, son consentement aux combos payants et ses limites de repli par appareil, et les limites d'hôte de la propre clé d'admission d'Advisor : `OPENCODEX_API_AUTH_TOKEN` ou le fichier de jeton du service s'il est défini et accepté par ce proxy, sinon la première clé d'API configurée. L'ordre des clés ne compte que dans ce dernier cas : placez en premier une clé qui peut atteindre le modèle Advisor, sinon chaque consultation est indisponible. Lorsqu'un jeton d'environnement ou de service est défini, c'est lui qui contrôle la consultation. Ces règles s'appliquent aussi aux choix de combo, aux modèles de décision imbriqués et aux nouvelles tentatives. Si ces règles empêchent la consultation, le worker poursuit sa tâche sans conseil.
 
 Par exemple, une clé `laptop` avec `allowMeteredComboTargets: false` ne peut pas dépenser sur des cibles de combo facturées via Advisor, et `fallback.devices.laptop.provider: false` bloque aussi les sauts de repli de fournisseur d'Advisor. Un appelant loopback sans clé a toujours besoin de l'option `allowMeteredTargets: true` du combo. Lorsque les deux clés définissent `allowMeteredComboTargets: true` et que le combo définit `allowMeteredTargets: true`, Advisor peut utiliser ses cibles facturées, y compris via l'écouteur loopback d'une liaison publique. Le serveur capture la politique de l'appelant lorsqu'il authentifie la requête, avant d'attendre de la capacité pour le corps ou de le lire ; des modifications ultérieures des clés ou du repli ne peuvent pas élargir cette consultation. Cela couvre aussi les assistants de vision routés, les requêtes compact et leurs modèles de décision, ainsi que chaque nouvelle tentative de candidat dans un tour WebSocket. Chaque nouveau tour WebSocket capture sa propre politique.
 
@@ -102,18 +119,20 @@ utilisation : un appel conseiller est toujours prouvable depuis les journaux.
 
 ## Comportement en cas d'échec
 
-Le conseiller échoue ouvertement : une consultation déjà envoyée qui échoue (modèle indisponible, configuration erronée, délai
-dépassé) donne au worker un court avis « conseiller indisponible », non trompeur (un message
-`<opencodex_advisor_unavailable>` pour preflight, un résultat d'outil en erreur pour manual), et
-la tâche continue ; rien n'est injecté uniquement quand la consultation est annulée, et un plan
-qui ne démarre aucune consultation (désactivé, sans modèle, ou activé sans consentement de partage courant) n'envoie aucun avis preflight. Un appel manuel `advisor()` sans consentement courant renvoie un résultat d'outil consent-required et n'envoie rien. Un échec de consultation ne fait jamais échouer la requête de
-codage, et une consultation ne change jamais le modèle principal de la session.
+Après une limitation de débit ou un refus d’accès ou de modèle, OpenCodex suspend les consultations automatiques et l’outil Advisor pour la même tâche et la même configuration pendant au moins une heure. Un délai `Retry-After` plus long est respecté. Le worker poursuit la tâche sans avis automatique répété. Un appel d’outil déjà demandé reçoit un résultat bref. Sans identité stable, la pause se limite à la requête. Une modification des paramètres permet un nouvel essai. Les consultations explicites par CLI ou MCP restent disponibles. Les autres échecs, comme un délai dépassé, conservent leur avis d’indisponibilité. Une annulation, la désactivation, l’absence de modèle ou de consentement valide ne produit aucun avis automatique. Un appel manuel sans consentement le signale sans transmettre de contexte. Le modèle principal reste le même.
 
 ## Limitations PR1
 
 - Les tours natifs OpenAI en passthrough (workers du pool ChatGPT) ne reçoivent pas l'outil
   synthétique ; le conseiller couvre les fournisseurs routés (traduits). La consultation
   preflight s'applique aux adaptateurs run-turn ; l'outil non.
+- Les requêtes `/v1/messages` traduites (par exemple Claude Code routé vers un fournisseur
+  traduit) reçoivent l'outil synthétique et la consultation preflight comme `/v1/responses` et
+  `/v1/chat/completions`. Les mêmes règles de `policy` et de consentement au partage de contexte
+  s'appliquent, et les réglages sont lus dans la configuration active : une révocation du
+  consentement empêche donc les requêtes déjà en cours de lancer une consultation qui n'a pas
+  encore été envoyée. Elle n'annule pas une consultation déjà envoyée et ne retire pas le contexte
+  déjà sorti du proxy.
 - Pas de détection sémantique de blocage, de revue finale, de niveaux d’escalade, de conseillers multiples ou de vote.
 - Le registre de déduplication preflight vit dans le processus ; après un redémarrage du proxy,
   une tâche en cours peut recevoir une tentative preflight de plus.

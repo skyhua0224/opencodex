@@ -21,15 +21,13 @@ CLI installation inspection reason codes, including Windows deferral, follow the
 
 ## Plaintext V2 agent messages
 
-`src/responses/plaintext-v2-agent-messages.ts` owns the experimental, configuration-only
-`plaintextV2AgentMessages` request compiler and response restoration. The default is unset;
-only explicit true on Responses ingress to the final canonical ChatGPT forward route activates it.
+`src/responses/plaintext-v2-agent-messages.ts` owns the experimental request compiler and response restoration. `src/types/multi-agent.ts` owns the shared surface-mode type used by configuration and re-exported by catalog parsing. The legacy `plaintextV2AgentMessages` field defaults to unset; explicit true, the explicitly selected `v2-plaintext` mode, or a per-model `v2-plaintext` entry in `multiAgentModeByModel` enables it through `isPlaintextV2AgentMessagesEnabled` in `src/config/multi-agent-surface.ts`; `isPlaintextV2AgentMessagesEnabledForModel` decides per request, and a model's own entry overrides the global mode. Selecting or leaving that mode preserves the independent legacy field. Only Responses ingress to the final canonical ChatGPT forward route activates rewriting. Catalog pins affect new sessions, but the compiler predicate is evaluated for every eligible request, including later requests from existing V2 sessions. Disabling this setting does not delete retained history, provider, response-cache or diagnostic copies.
 A default collaboration catalog is required: top-level `tools`, or, when that field is absent,
 the first input item's developer `additional_tools` catalog used by Responses Lite. Explicit
 top-level catalogs take precedence; user-role and later historical catalogs do not opt in.
 The compiler preserves caller objects,
 aliases the namespace and three message functions, and removes only their true encryption marker.
-Declaration/reference collisions refuse the whole rewrite without changing the request.
+Declaration/reference collisions refuse the whole rewrite without changing the request. The request-level mode decision is captured once for combo children and internal retries; a disabled setting at normalization prevents compilation while keeping the captured replay scope strict.
 
 `src/adapters/openai-responses.ts` returns request-local alias capabilities. The Responses core
 refreshes them after every request rebuild and restores JSON, SSE and WebSocket identities after
@@ -50,6 +48,7 @@ response/debug state. This is application-level plaintext over HTTPS, depends on
 upstream behavior, and does not decrypt existing tasks or replace authenticated recovery.
 
 Restored calls and selectors carry an explicit collaboration namespace and unqualified child name.
+Restoration treats a null namespace as absent, rejects non-string namespace types, and restores the native namespace/name pair before HTTP/WS delivery and continuation publication.
 Codex treats qualified names literally and defaults absent namespaces to functions. Only child
 declarations inherit their restored namespace container; the compiler never invents an empty
 encryption marker when the upstream omitted it or returned a nonempty marker.
@@ -60,9 +59,9 @@ Pool credentials used by subagent routes can be
 [linked to Orca-managed homes](codex-home.md#orca-source-owned-account-import). The account-store
 resolver enforces source identity and expiry before those credentials reach routing.
 
-## Multi-agent surface mode (3-state)
+## Multi-agent surface mode
 
-See [surface selection and capacity](subagent-capacity.md#multi-agent-surface-mode-3-state) for the mode, global flag and hybrid configuration contract.
+See [surface selection and capacity](subagent-capacity.md#multi-agent-surface-selection) for the mode, global flag and hybrid configuration contract.
 
 ### Concurrent child limit
 
@@ -153,9 +152,9 @@ recipient, sender, ciphertexts) rather than a delimiter-joined string, so no fie
 a boundary. One fixed-endpoint request forwards separate parts, and assignment
 replacement compares the complete original item snapshot before splicing the run. Recovery output
 is model-transcribed plaintext, not cryptographic fidelity proof. An opt-in `retries` bound — off
-by default and capped at two extra sends — re-issues the same admitted request only on a transient
-upstream status or a transport failure, inside the same deadline and shared flight; terminal
-statuses, invalid output, and budget exhaustion keep the bounded refusal reasons unchanged.
+by default and capped at two extra sends — re-issues the admitted request only on a transient status
+or transport failure, within the same deadline and shared flight. The request that starts the flight
+owns its [recovery attempt telemetry](transports/response-turn-membership.md). Cache hits and requests joining the flight do not claim its sends.
 Recovery recognises all four codex-rs message types (NEW_TASK, MESSAGE, FOLLOWUP_TASK,
 FINAL_ANSWER); a FINAL_ANSWER envelope may omit the Task name line, in which case the
 structured recipient is not cross-checked because the envelope names no recipient, and
@@ -279,7 +278,7 @@ and `tests/server/server-native-catalog-priority.test.ts`.
 
 When account selectors are active, one featured bare native id expands into a complete selector row
 group. Catalog priorities use the selector count as a stride so each group stays together without
-widening Codex's five-row advertisement window. Fresh defaults are Astra, GPT-6.1 Sol and Luna
+widening Codex's five-row advertisement window. Fresh defaults are GPT-6.2 Astra, GPT-6.2 Sol and GPT-6 Luna
 (`DEFAULT_SUBAGENT_MODELS`). Startup upgrades unmarked rosters once: prepend `gpt-6-astra`, retain the first four unique
 non-Astra choices, then move retained bare `gpt-5.5` last. The old fifth choice is dropped;
 an unmarked empty list becomes Astra only, and an unset list receives the fresh defaults.
@@ -288,7 +287,8 @@ and drops every other bare `gpt-5.5`/`gpt-5.6` id; ids with a `/` are untouched,
 empty by the cleanup receives the defaults.
 A third one-time step (version 3) rewrites bare `gpt-6-sol` to `gpt-6.1-sol` in place without
 duplicating it; routed and account-qualified ids keep their spelling, and GPT-6 Sol re-added later
-stays. `subagentModelsVersion: 3` records completion, so later user edits (including an empty list or
+stays. Version 4 replaces bare `gpt-6-astra` and `gpt-6.1-sol` in place with their GPT-6.2 successors and deduplicates while keeping qualified IDs.
+`subagentModelsVersion: 4` records completion, so later user edits (including an empty list or
 removing Astra) persist. The migration rebases on the latest disk config under the existing
 mutation lock; failed persistence degrades to an in-memory roster for that run without a stale
 whole-config overwrite. Existing disabled-model visibility rules remain unchanged.
@@ -595,6 +595,6 @@ Automatic account exhaustion and recovery use the [spendable Codex credit eviden
 
 ### Forced Claude Code subagent model
 
-`src/claude/subagent-model.ts` shares the roster alias and authoritative context-marker resolver with routed launch force. `claudeCode.subagentModelForce` is opt-in and default-off. Force availability excludes retained unavailable roster entries. Caller-added `[1m]` suffixes require a finite authoritative long window (`src/claude/long-context.ts`: 1M, or at least the 829,800 default compact window; a genuine 1M for Claude models on either Anthropic pool or a bare `claude-*` id) or an exact advertised marked identity; generated markers follow the same rule; exact upstream ids remain literal, while legacy roster marker handling is unchanged. `claudeCode.contextAccounting` `"200k"` stops automatic marking on generated and forced selectors; an explicit `[1m]` still follows the window rule above ([Claude Desktop picker mode](clients/claude-desktop.md#picker-mode-the-desktop-egress-proxy)). The generated-agent legacy directive cannot replace a wire selector matching the configured forced alias. `src/claude/subagent-force-status.ts` performs bounded, read-only server-local version and settings-key inspection; unknown is not supported.
+`src/claude/subagent-model.ts` shares the roster alias and authoritative context-marker resolver with routed launch force. `entryParts` resolves configured combo aliases (including bare aliases) to canonical `combo/<id>` aliases unless a physical `combo` provider is preserved or a `nativeAlias` combo is disabled in `disabledModels`, so roster generation, force exposure, disabled-model checks, and `[1m]` context lookup share the same combo identity while enabled native OpenAI slugs stay usable when a `nativeAlias` combo is disabled or omitted from catalog selectors. A generated agent keeps its name from the roster entry as written (`ocx-<alias>`), so existing references survive; only its model route is canonical. `claudeCode.subagentModelForce` is opt-in and default-off. Force availability excludes retained unavailable roster entries. Caller-added `[1m]` suffixes require a finite authoritative long window (`src/claude/long-context.ts`: 1M, or at least the 829,800 default compact window; a genuine 1M for Claude models on either Anthropic pool or a bare `claude-*` id) or an exact advertised marked identity; generated markers follow the same rule; exact upstream ids remain literal, while legacy roster marker handling is unchanged. `claudeCode.contextAccounting` `"200k"` stops automatic marking on generated and forced selectors; an explicit `[1m]` still follows the window rule above ([Claude Desktop picker mode](clients/claude-desktop.md#picker-mode-the-desktop-egress-proxy)). The generated-agent legacy directive cannot replace a wire selector matching the configured forced alias. `src/claude/subagent-force-status.ts` performs bounded, read-only server-local version and settings-key inspection; unknown is not supported.
 
 Explicit gateway selectors outrank generated-agent `ocx-route` fallback independently of saved force state. `src/claude/inbound-model-options.ts` shares this precedence across Messages and count-tokens; bare Claude fallback and requests without directives retain their existing behavior. Native Claude force targets use reversible native aliases, restored before existing credential/model-map checks. Connected launch exposure comes from fresh authenticated gateway rows, not cached context-window keys; acquisition is independent of cache-write success.

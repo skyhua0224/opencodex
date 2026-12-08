@@ -9,6 +9,7 @@ import { stripOpenAiOnlyWebSearchFields } from "./web-search";
 
 /**
  * Codex requests output.encrypted_content, which xAI, Meta, Azure and Kimi Code reject with HTTP 400.
+ * OpenCode Go uses the same compatibility policy because some of its Responses backends reject it.
  * The caller gates this on the destination. Preserve reasoning.encrypted_content
  * for stateless replay and leave unknown or malformed values for upstream validation.
  */
@@ -296,6 +297,33 @@ export function stripCanonicalOnlyTopLevelFields(body: unknown): unknown {
 }
 
 /**
+ * Top-level keys emitted only by the ChatGPT Codex client (`chatgpt.com/backend-api/codex`) that
+ * neither third-party Responses gateways nor the public OpenAI API (`api.openai.com/v1/responses`)
+ * accept:
+ * - `request_country`: geo hint attached by codex-cli 0.174+ / ChatGPT Desktop from ChatGPT auth.
+ * - `client_metadata`: Codex WebSocket `response.create` per-turn header envelope (thread/turn ids,
+ *   `x-codex-turn-state`, `ws_request_header_x_openai_internal_codex_responses_lite`, etc.).
+ *
+ * Strip these on every non-canonical destination (including `api.openai.com/v1` and third-party
+ * Responses gateways) in both `passthrough.ts` and `compact.ts`, while keeping them intact on the
+ * canonical ChatGPT forward backend.
+ */
+const CANONICAL_CHATGPT_ONLY_TOP_LEVEL_FIELDS: readonly string[] = [
+  "request_country",
+  "client_metadata",
+];
+
+/** Remove ChatGPT-Codex-only top-level keys without mutating the caller-owned body. */
+export function stripCanonicalOnlyChatgptTopLevelFields(body: unknown): unknown {
+  if (!isPlainObject(body)) return body;
+  if (!CANONICAL_CHATGPT_ONLY_TOP_LEVEL_FIELDS.some(field => Object.hasOwn(body, field))) return body;
+
+  const next = { ...body };
+  for (const field of CANONICAL_CHATGPT_ONLY_TOP_LEVEL_FIELDS) delete next[field];
+  return next;
+}
+
+/**
  * OpenAI-private input item TYPES, the item-level sibling of the two tables above.
  *
  * Each one is a positional control the OpenAI Responses backend interprets where it sits in
@@ -361,6 +389,13 @@ export function stripRejectedSamplingParams(
  * — `call_id` pairing is unaffected. Also repairs missing or broken xAI custom_tool_call IDs
  * when `requireCustomCallIds` is true, regardless of `preserveIds`.
  * Matches codex-rs behavior (core/src/client.rs:918-925).
+ *
+ * A hosted `web_search_call` keeps its ID. The ID is the search's identity, not a reference to
+ * a stored item: a gateway that bridges a provider's server-side search rebuilds the call, with
+ * whatever results the replayed cell still carries, from it. CLIProxyAPI rebuilds Claude's
+ * `server_tool_use` and `web_search_tool_result` from that ID and drops a cell without one, so
+ * the next turn lost the search (#9300). Keeping the ID restores nothing a client dropped: a
+ * cell replayed without `results` still reaches the gateway without them.
  */
 export function stripItemIdsWhenUnstored(
   body: unknown,
@@ -396,7 +431,7 @@ export function stripItemIdsWhenUnstored(
         return item;
       }
     }
-    if (preserveIds || body.store !== false || !("id" in item)) return item;
+    if (preserveIds || body.store !== false || !("id" in item) || item.type === "web_search_call") return item;
     changed = true;
     const next = { ...item };
     delete next.id;

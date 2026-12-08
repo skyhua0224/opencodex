@@ -30,6 +30,7 @@ export const CURSOR_BUDGET_TARGET_KEY = "cursor";
 export interface CursorTurnExecutionOptions {
   /** Absent means unlimited; present means every retry is a physical send the request pays for. */
   sendBudget?: RequestExecutionBudget;
+  beforePhysicalSend?: () => void;
   /** Observes each physical run request; `ordinal` counts from 1 within this turn. */
   onPhysicalSend?: (send: { ordinal: number; recovery?: AttemptRecoveryKind }) => void;
 }
@@ -48,8 +49,8 @@ export function isRetryableCursorError(err: unknown): boolean {
   const code = typeof err === "object" && err && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
   const message = err instanceof Error ? err.message : typeof err === "string" ? err : "";
   const haystack = `${code} ${message}`.toLowerCase();
-  if (/auth|unauthor|forbidden|invalid|permission|denied|not found|unsupported/.test(haystack)) return false;
-  if (/resource.exhausted|resource_exhausted|rate limit|too many requests|throttl/.test(haystack)) return false;
+  if (/auth|unauthor|forbidden|invalid|permission|denied|not found|unsupported|failed_precondition|failed precondition|context limit|conversation_too_long|error_max_tokens|outdated_client|bad_model_name|model_no_longer_supported|max_mode_required|account_closed|failed with http 400|failed with http 404/.test(haystack)) return false;
+  if (/resource.exhausted|resource_exhausted|rate limit|too many requests|throttl|usage_limit|usage_pricing_required|error_rate_limited/.test(haystack)) return false;
   if (haystack.includes("nghttp2_cancel") || haystack.includes("stream suspended")) return false;
   return (
     haystack.includes("econnreset") ||
@@ -62,7 +63,12 @@ export function isRetryableCursorError(err: unknown): boolean {
     haystack.includes("socket hang up") ||
     haystack.includes("connection reset") ||
     haystack.includes("unavailable") ||
-    haystack.includes("timed out")
+    haystack.includes("timed out") ||
+    haystack.includes("error_network_error") ||
+    haystack.includes("failed with http 408") ||
+    haystack.includes("failed with http 502") ||
+    haystack.includes("failed with http 503") ||
+    haystack.includes("failed with http 504")
   );
 }
 
@@ -103,6 +109,7 @@ export async function runCursorTurnWithRetry(
   onEvent: (message: CursorServerMessage, transport: CursorTransport) => void,
   execution: CursorTurnExecutionOptions = {},
 ): Promise<void> {
+  let ordinal = 0;
   for (let attempt = 0; ; attempt++) {
     if (signal?.aborted) throw abortError(signal);
     // Admitted before the transport is built: a refused send must not open a connection, and
@@ -112,16 +119,19 @@ export async function runCursorTurnWithRetry(
       sendClass: "transient",
       targetKey: CURSOR_BUDGET_TARGET_KEY,
     });
-    if (decision && (!decision.allowed || !decision.permit.use())) {
+    if (decision && !decision.allowed) {
       throw new SendBudgetExhaustedError(providerErrorDestinationLabel(CURSOR_BUDGET_TARGET_KEY));
     }
-    execution.onPhysicalSend?.({
-      ordinal: attempt + 1,
-      // Cursor retries only pre-commit transport failures, so every retry send is the
-      // connection-reset class; there is no re-send of a turn the server may have accepted.
-      ...(attempt > 0 ? { recovery: "connection-reset" as const } : {}),
-    });
-    const transport = makeTransport(input);
+    const permit = decision?.allowed ? decision.permit : undefined;
+    const onRunDispatch = () => {
+      signal?.throwIfAborted();
+      execution.beforePhysicalSend?.();
+      if (permit && !permit.use()) throw new SendBudgetExhaustedError(providerErrorDestinationLabel(CURSOR_BUDGET_TARGET_KEY));
+      execution.onPhysicalSend?.({ ordinal: ++ordinal, ...(attempt > 0 ? { recovery: "connection-reset" } : {}) });
+    };
+    let transport: CursorTransport;
+    try { transport = makeTransport({ ...input, onRunDispatch }); }
+    catch (error) { permit?.release(); throw error; }
     let emittedAny = false;
     let closed = false;
     // Best-effort close: a cleanup failure must never replace the run outcome (or kill
@@ -173,6 +183,7 @@ export async function runCursorTurnWithRetry(
       await closeOnce();
       await sleepWithAbort(backoffMs, signal);
     } finally {
+      permit?.release();
       await closeOnce();
     }
   }

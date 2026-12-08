@@ -1,4 +1,5 @@
-import { contextTierRecordConfigError, modelCapabilitiesConfigError, mergeModelCapabilities } from "../../config/provider-validation";
+import { canonicalAutoReviewModelKey, carryModelCapabilityProbes, contextTierRecordConfigError, dropPatchedModelCapabilityProbes, mergeModelCapabilities, modelCapabilitiesConfigError } from "../../config/provider-validation";
+import { preserveOmittedLiveProviderFields } from "./provider-omitted-fields";
 import { DECLARABLE_HOSTED_TOOL_TYPES } from "../../responses/hosted-tool-policy";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -43,8 +44,8 @@ import {
 } from "../../oauth";
 import { commitProviderPatch } from "./provider-patch-transaction";
 import { captureConfigTopLevelRollback } from "../../config/rebase-provenance";
-import { canonicalAutoReviewModelKey, mergeModelPinnedEfforts, modelPinnedEffortsConfigError, pinnedReasoningEffortConfigError } from "../../config/provider-validation";
-import { replaceProviderAccountSet } from "../../oauth/store";
+import { applyProviderPinFields } from "./provider-pin-fields";
+import { releaseRemovedProviderCredentials } from "./provider-credential-release";
 import { captureModelsOAuthTarget, mayResolveModelsOAuth, modelsOAuthTargetMatches } from "../../oauth/model-discovery-auth";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
@@ -56,7 +57,7 @@ import { parseAntigravityAvailableModels } from "../../providers/antigravity-mod
 import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/key-providers";
 import {
   applyProviderCompatPatchFields,
-  carryProviderCompatFields,
+  carryProviderCompatFields, dropStaleEditorProbeProvenance,
   providerCompatFieldConfigError,
   providerOverwriteKeepsDestination,
   sampleProviderOverwrite,
@@ -73,10 +74,21 @@ import {
   readBoundedDiscoveryJson,
   resolveProviderModelDiscovery,
 } from "../../providers/model-discovery";
-import { extractGoogleAiStudioModelItems } from "../../providers/google-ai-studio-model-discovery";
+import {
+  buildVertexProviderModelsRequest,
+  collectVertexPublisherModelPages,
+  countDiscoveryResponseBytes,
+  extractGoogleNativeModelItems,
+  resolveVertexDiscoveryAuth,
+  vertexDiscoveryAuthIsCurrent,
+  vertexDiscoveryDeadline,
+  type VertexDiscoveryAuth,
+} from "../../providers/google-vertex-model-discovery";
 import { routedSlug, slugEquals } from "../../providers/slug-codec";
+import { isXaiGrokOAuth, readXaiLegacyPrivacyError, XAI_LEGACY_PRIVACY_MESSAGE } from "../../providers/xai-privacy-mode";
 import { clearAccountQuotaCache, clearProviderQuotaCache, fetchProviderQuotaReports } from "../../providers/quota";
-import { getCachedProviderRoutingQuota } from "../../providers/quota-routing-cache";
+import { clearPassiveKeyLimits, listPassiveKeyLimits, passiveProviderOwnership } from "../../providers/passive-key-observation";
+import { providerRoutingQuota } from "./provider-routing-quota";
 import { PROVIDER_QUOTA_MAX_AGE_MS, type ProviderRoutingQuota } from "../../providers/quota-types";
 import { cachedProviderQuotaIsExhausted } from "../../combos/resolve";
 import { probeJevDecisionProvider } from "../../combos/jev";
@@ -99,6 +111,7 @@ import { getUsageDebugLogEntries } from "../../usage/debug";
 import { parseRange, parseUsageSurface, summarizeUsage } from "../../usage/summary";
 import { stripCodexRuntimeProviderFields } from "../../codex/auth-context";
 import { getProviderRegistryEntry } from "../../providers/registry";
+import { providerFastOptInEntry } from "../../providers/fast-opt-in";
 import { getDebugLogEntries } from "../../lib/debug-log-buffer";
 import { getInjectionDebugLogEntries } from "../../lib/injection-debug-log";
 import {
@@ -123,9 +136,10 @@ import {
   safeConfigDTO,
   type ProviderEditorConfigDTO,
 } from "../auth-cors";
-import { providerCatalogCapabilityConfigError } from "./provider-capability-config";
+import { codexDaybreakModelOptionsResponse, codexDaybreakProviderSummary, providerCatalogCapabilityConfigError } from "./provider-capability-config";
 import { providerEmptyToolOutputConfigError } from "../../config/provider-validation";
 import { applyThinkingDisplayPatchFields } from "./provider-thinking-display-patch";
+import { applyOpenRouterRoutingPatchFields } from "./provider-openrouter-routing-patch";
 import { applySystemEnvToggle } from "../system-env";
 import {
   LOCAL_PROVIDER_RELOAD_NAME_HEADER,
@@ -158,7 +172,7 @@ type ProviderPatchApplication =
       headersTouched: boolean;
     };
 
-const PROVIDER_ALIAS_OVERLAY_FIELDS = ["alias", "modelAliases", "defaultAliases"] as const;
+const PROVIDER_ALIAS_OVERLAY_FIELDS = ["alias", "modelAliases", "defaultAliases", "aliasTemplate"] as const;
 type ProviderAliasOverlayField = typeof PROVIDER_ALIAS_OVERLAY_FIELDS[number];
 
 /**
@@ -259,6 +273,7 @@ function providerEditorCandidate(
     const namespaceCollision = codexAccountNamespaceProviderCollisionError(candidate.codexAccountNamespaces, name);
     if (namespaceCollision) return { ok: false, status: 409, error: namespaceCollision, code: "provider_namespace_conflict" };
     const merged = mergeProviderEditorRow(persisted.providers[name], baseline.providers[name], publicProvider);
+    dropStaleEditorProbeProvenance(merged, persisted.providers[name]);
     const markerCollision = anthropicInstancePublicationError(name, merged, persisted.providers[name]);
     if (markerCollision) return { ok: false, status: 409, error: markerCollision, code: "anthropic_instance_collision" };
     const transportCandidate = providerTransportValidationCandidate(merged as unknown as Record<string, unknown>);
@@ -324,27 +339,6 @@ function adoptProviderEditorCandidate(live: OcxConfig, persisted: OcxConfig): vo
   else live.disabledModels = [...persisted.disabledModels];
   if (persisted.modelDiscovery === undefined) delete live.modelDiscovery;
   else live.modelDiscovery = structuredClone(persisted.modelDiscovery);
-}
-
-/** Share pin merge/clear semantics between POST and the PATCH mask. */
-function applyProviderPinFields(
-  next: OcxProviderConfig,
-  patch: Record<string, unknown>,
-  current: OcxProviderConfig | undefined,
-): string | null {
-  const scalarError = pinnedReasoningEffortConfigError(patch.pinnedReasoningEffort, true);
-  const mapError = modelPinnedEffortsConfigError(patch.modelPinnedReasoningEfforts, "modelPinnedReasoningEfforts", true);
-  if (scalarError || mapError) return scalarError ?? mapError;
-  const scalar = Object.hasOwn(patch, "pinnedReasoningEffort")
-    ? patch.pinnedReasoningEffort : current?.pinnedReasoningEffort;
-  const map = Object.hasOwn(patch, "modelPinnedReasoningEfforts")
-    ? mergeModelPinnedEfforts(current?.modelPinnedReasoningEfforts, patch.modelPinnedReasoningEfforts)
-    : current?.modelPinnedReasoningEfforts;
-  if (scalar === undefined || scalar === null || scalar === "") delete next.pinnedReasoningEffort;
-  else next.pinnedReasoningEffort = scalar as string;
-  if (map === undefined) delete next.modelPinnedReasoningEfforts;
-  else next.modelPinnedReasoningEfforts = { ...map };
-  return null;
 }
 
 /**
@@ -432,6 +426,13 @@ function applyProviderPatchFields(
   if (Object.hasOwn(rawBody, "allowPrivateNetwork")) {
     if (typeof rawBody.allowPrivateNetwork !== "boolean") return { error: "allowPrivateNetwork must be a boolean" };
     next.allowPrivateNetwork = rawBody.allowPrivateNetwork;
+    touched = true;
+  }
+  if (Object.hasOwn(rawBody, "videoApi")) {
+    const value = rawBody.videoApi;
+    if (value === null || value === "") delete next.videoApi;
+    else if (value === "xai" || value === "openai") next.videoApi = value;
+    else return { error: "videoApi must be xai, openai, or null to clear" };
     touched = true;
   }
   if (Object.hasOwn(rawBody, "liveModels")) {
@@ -526,6 +527,7 @@ function applyProviderPatchFields(
     const capabilities = mergeModelCapabilities(next.modelCapabilities, rawBody.modelCapabilities);
     if (capabilities === undefined) delete next.modelCapabilities;
     else next.modelCapabilities = capabilities;
+    dropPatchedModelCapabilityProbes(next, rawBody.modelCapabilities);
     touched = true;
   }
   if (Object.hasOwn(rawBody, "modelContextTiers")) {
@@ -699,6 +701,11 @@ function applyProviderPatchFields(
     if (displayError) return displayError;
     touched = true;
   }
+  if (Object.hasOwn(rawBody, "openRouterRouting") || Object.hasOwn(rawBody, "modelOpenRouterRouting")) {
+    const routingError = applyOpenRouterRoutingPatchFields(next, rawBody);
+    if (routingError) return routingError;
+    touched = true;
+  }
   if (Object.hasOwn(rawBody, "noStructuredOutputModels")) {
     const value = rawBody.noStructuredOutputModels;
     if (value === null) {
@@ -774,7 +781,7 @@ function applyProviderPatchFields(
     touched = true;
   }
   // The reasoning-replay lists, foldDeveloperRoleToSystem and reasoningWireFormat (#5563).
-  const compat = applyProviderCompatPatchFields(rawBody, next);
+  const compat = applyProviderCompatPatchFields(rawBody, next, name);
   if ("error" in compat) return { error: compat.error };
   if (compat.touched) touched = true;
 
@@ -841,6 +848,9 @@ function applyProviderPatchFields(
     // was ignored for the DNS probe so it cannot linger on the live row.
     delete next.allowPrivateNetwork;
   }
+  if (next.modelCapabilityProbes && !providerOverwriteKeepsDestination(next, provider, sampleProviderOverwrite(rawBody))) {
+    delete next.modelCapabilityProbes;
+  }
   return { next, touched, editorTouched, enablingOpenAi, headersTouched };
 }
 
@@ -866,6 +876,7 @@ function canonicalOpenAiBudgetPatchError(
   return providerManagementConfigError("openai", applied.next)
     ?? providerEmptyToolOutputConfigError("openai", applied.next);
 }
+
 
 const PANEL_QUOTA_SOURCE_PREFIX = "panel:";
 
@@ -1019,40 +1030,6 @@ function panelRoutingQuota(quota: Record<string, unknown>, now: number): Provide
   };
 }
 
-function providerRoutingQuota(config: OcxConfig, name: string, now: number): ProviderRoutingQuota {
-  const provider = hasOwnProvider(config.providers, name) ? config.providers[name] : undefined;
-  const quota = getCachedProviderRoutingQuota(name, provider, now);
-  if (!quota || !Number.isFinite(quota.updatedAt) || quota.updatedAt < 0 || quota.updatedAt > now
-    || now >= quota.updatedAt + PROVIDER_QUOTA_MAX_AGE_MS) return { state: "unknown" };
-
-  // Removing search/MCP windows may leave only a timestamp. That is not inference evidence.
-  const percentages = [quota.fiveHourPercent, quota.weeklyPercent, quota.monthlyPercent,
-    ...(quota.customWindows ?? []).filter(window => window.modelId === undefined).map(window => window.percent)];
-  const hasPercentage = percentages.some(value => typeof value === "number" && Number.isFinite(value) && value >= 0);
-  const credits = quota.creditsUsd;
-  const hasCredits = credits !== undefined && Number.isFinite(credits.percent)
-    && credits.percent >= 0 && Number.isFinite(credits.remaining);
-  if (!hasPercentage && !hasCredits) return { state: "unknown" };
-
-  const state = cachedProviderQuotaIsExhausted(quota, now) ? "exhausted" : "available";
-  let validUntil = quota.updatedAt + PROVIDER_QUOTA_MAX_AGE_MS;
-  if (state === "exhausted") {
-    const resets = [quota.fiveHourResetAt, quota.weeklyResetAt, quota.monthlyResetAt,
-      ...(quota.customWindows ?? []).filter(window => window.modelId === undefined).map(window => window.resetAt)]
-      .filter((reset): reset is number => typeof reset === "number" && Number.isFinite(reset)
-        && reset > now && reset < validUntil)
-      .sort((left, right) => left - right);
-    // Reuse dispatch's predicate: another exhausted window or USD cap may still block.
-    for (const reset of resets) {
-      if (!cachedProviderQuotaIsExhausted(quota, reset)) {
-        validUntil = reset;
-        break;
-      }
-    }
-  }
-  return { state, updatedAt: quota.updatedAt, validUntil };
-}
-
 export async function handleProviderRoutes(ctx: ManagementContext): Promise<Response | null> {
   const { req, url, config, deps, principal, convergeCodexCatalog, syncClaudeAgentDefsBestEffort } = ctx;
 
@@ -1065,6 +1042,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const external = panelQuotaRows(config, Date.now());
     return jsonResponse({
       ...snapshot,
+
       ...(panelRefresh ? { panelRefresh } : {}),
       reports: [...snapshot.reports, ...external].map(report => {
         const source = typeof report.source === "string" ? report.source : "";
@@ -1080,12 +1058,16 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
           ...(capacityHold ? { capacityHold } : {}),
         };
       }),
+
+      passiveKeyLimits: listPassiveKeyLimits(config),
+
     });
   }
 
   const keyPacingResponse = handleProviderKeyPacingRoutes(ctx);
   if (keyPacingResponse) return keyPacingResponse;
 
+  if (url.pathname === "/api/providers/daybreak-models" && req.method === "GET") return jsonResponse(await codexDaybreakModelOptionsResponse(config), 200, req, config);
   if (url.pathname === "/api/providers" && req.method === "GET") {
     return jsonResponse(Object.entries(config.providers).map(([name, p]) => ({
       name, adapter: p.adapter, baseUrl: publicProviderBaseUrl(p.baseUrl), defaultModel: p.defaultModel,
@@ -1093,37 +1075,35 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       // Presence only (#959 review): header names and values never leave the process.
       hasHeaders: !!p.headers && Object.keys(p.headers).length > 0,
       allowPrivateNetwork: p.allowPrivateNetwork === true,
+      ...(p.videoApi ? { videoApi: p.videoApi } : {}),
       preserveResponsesReasoningContent: p.preserveResponsesReasoningContent,
       promoteAdditionalTools: p.promoteAdditionalTools,
+      forwardAdvisorTool: p.forwardAdvisorTool,
       liveModels: p.liveModels !== false,
       requestPacing: p.requestPacing,
       models: p.models ?? [],
-      contextWindow: p.contextWindow,
-      inferContextWindow: p.inferContextWindow,
-      modelContextWindows: p.modelContextWindows,
-      modelContextTiers: p.modelContextTiers,
-      modelCapabilities: p.modelCapabilities,
-      pinnedReasoningEffort: p.pinnedReasoningEffort,
-      modelPinnedReasoningEfforts: p.modelPinnedReasoningEfforts,
-      modelAutoCompactTokenLimits: p.modelAutoCompactTokenLimits,
-      modelSupportsServiceTier: p.modelSupportsServiceTier,
-      modelSuppressSyntheticMax: p.modelSuppressSyntheticMax,
-      noStructuredOutputModels: p.noStructuredOutputModels,
+      contextWindow: p.contextWindow, inferContextWindow: p.inferContextWindow,
+      modelContextWindows: p.modelContextWindows, modelContextTiers: p.modelContextTiers,
+      modelCapabilities: p.modelCapabilities, modelCapabilityProbes: p.modelCapabilityProbes,
+      pinnedReasoningEffort: p.pinnedReasoningEffort, modelPinnedReasoningEfforts: p.modelPinnedReasoningEfforts,
+      modelAutoCompactTokenLimits: p.modelAutoCompactTokenLimits, modelSupportsServiceTier: p.modelSupportsServiceTier,
+      modelSuppressSyntheticMax: p.modelSuppressSyntheticMax, noStructuredOutputModels: p.noStructuredOutputModels,
       noJsonSchemaModels: p.noJsonSchemaModels,
       unsupportedHostedTools: p.unsupportedHostedTools,
       unsupportedHostedToolsWithClientTools: p.unsupportedHostedToolsWithClientTools,
       retainModels: p.retainModels,
       omitReasoningEffortWithToolsModels: p.omitReasoningEffortWithToolsModels,
       upstreamHttpVersion: p.upstreamHttpVersion,
-      // As configured: unset on canonical `openai` means upstream WebSocket, so never coerce to false.
-      upstreamWebsocket: p.upstreamWebsocket,
+      transientRetryOn5xx: p.transientRetryOn5xx,
+      upstreamWebsocket: p.upstreamWebsocket, // Unset keeps upstream WebSocket enabled for canonical OpenAI.
       authMode: p.authMode,
       apiKeyTransport: p.apiKeyTransport,
       disabled: p.disabled === true,
       codexAccountMode: providerCodexAccountMode(name, p),
+      ...codexDaybreakProviderSummary(name, p),
       ...(name === "xai" ? { xaiResponsesOptInState: xaiResponsesOptInState(p) } : {}),
       // Only opt-in Fast lanes (Anthropic fast mode bills usage credits) get a dashboard switch.
-      ...(getProviderRegistryEntry(name)?.fastOptIn === true ? { fastOptIn: { enabled: p.fastEnabled === true } } : {}),
+      ...(providerFastOptInEntry(name, p) ? { fastOptIn: { enabled: p.fastEnabled === true } } : {}),
       discovery: p.liveModels === false ? undefined : getProviderDiscoveryStatus(name), ...providerTlsProfileDiagnostic(name, p),
       ...(name === "openai" && isCanonicalOpenAiForwardProvider(p)
         ? { entitlement: getCodexModelEntitlementStatus(config) }
@@ -1196,6 +1176,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     if (sourceChanged || currentDiskConfig === null) {
       return jsonResponse({ error: "provider reload source changed" }, 409);
     }
+    clearPassiveKeyLimits(name);
     reconcileLiveStateStores();
     // The complete disk snapshot owns display overlays, including providers that this
     // live routing instance deliberately does not adopt.
@@ -1303,6 +1284,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
 
     cleanupRemovedGcpCredentials(removedCredentials);
     adoptProviderEditorCandidate(config, outcome.value.config);
+    clearPassiveKeyLimits();
     reconcileLiveStateStores();
     refreshConfigDerivedRegistries(outcome.value.config);
     clearGatherRoutedModelsInflight();
@@ -1415,6 +1397,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     // erase hand-edited per-model prices from Logs/Usage estimates.
     const existingCosts = config.providers[name]?.modelCosts;
     if (existingCosts && !prov.modelCosts) prov.modelCosts = existingCosts;
+    if (prov.priceMultiplier === undefined && config.providers[name]?.priceMultiplier !== undefined) prov.priceMultiplier = config.providers[name]!.priceMultiplier;
     // The add/edit form also omits auto-review selectors. Preserve hand-configured
     // provider-wide and per-model targets across an unrelated overwrite; clearing is
     // explicit through PATCH with null.
@@ -1444,6 +1427,10 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     // An overwrite must not spend a second subscription account's quota as a side effect.
     const existingFailover = config.providers[name]?.oauthAccountFailover;
     if (existingFailover && !prov.oauthAccountFailover) prov.oauthAccountFailover = existingFailover;
+
+    if (!Object.hasOwn(body.provider, "cacheAffinity") && config.providers[name]?.cacheAffinity !== undefined) {
+      prov.cacheAffinity = config.providers[name]!.cacheAffinity;
+    }
     // ...and to hand-edited context windows. `ProviderPayload` (gui/src/provider-payload.ts)
     // has no member for either field, so the add/edit form structurally cannot send them:
     // absence in the request means "not carried", never "the user deleted it". Deletion goes
@@ -1503,6 +1490,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       : mergeModelCapabilities(config.providers[name]?.modelCapabilities, undefined);
     if (capabilities === undefined) delete prov.modelCapabilities;
     else prov.modelCapabilities = capabilities;
+    carryModelCapabilityProbes(prov, rawProvider, config.providers[name], providerOverwriteKeepsDestination(prov, config.providers[name], overwriteSample));
     // The add/edit form omits wire choices. Read after DNS so a concurrent switch
     // remains authoritative, including the marker that protects it on the next boot.
     if (name === "xai") {
@@ -1546,18 +1534,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       if (submittedModelContextTiers && liveTiers) candidate.modelContextTiers = Object.assign(Object.create(null), liveTiers, candidate.modelContextTiers ?? {});
       else if (!submittedModelContextTiers && liveTiers) candidate.modelContextTiers = { ...liveTiers };
       else if (!submittedModelContextTiers) delete candidate.modelContextTiers;
-      // Read omitted policy at publication time, after any concurrent operator edit.
-      if (!Object.hasOwn(rawProvider, "accountAutoPause")) {
-        const livePolicy = config.providers[name]?.accountAutoPause;
-        if (livePolicy === undefined) delete candidate.accountAutoPause;
-        else candidate.accountAutoPause = structuredClone(livePolicy);
-      }
-      // Full forms omit the opt-in; preserve the latest value, including a concurrent clear.
-      if (!Object.hasOwn(rawProvider, "inferContextWindow")) {
-        const liveInference = config.providers[name]?.inferContextWindow;
-        if (liveInference === undefined) delete candidate.inferContextWindow;
-        else candidate.inferContextWindow = liveInference;
-      }
+      preserveOmittedLiveProviderFields(candidate, rawProvider, config.providers[name]);
       const draft = { ...(registrationDraft ?? config), providers: { ...config.providers, [name]: candidate }, ...(body.setDefault === true ? { defaultProvider: name } : {}) };
       const validation = validateConfigCandidate(draft); if (!validation.ok) { validationError = validation.error; return; }
       try {
@@ -1582,6 +1559,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       }
     });
     if (validationError !== undefined) return jsonResponse({ error: validationError }, 400);
+    clearPassiveKeyLimits(name);
     cleanupRemovedGcpCredentials(removedCredentials);
     reconcileLiveStateStores();
     if (prov.apiKey && prov.apiKeyPool) {
@@ -1773,9 +1751,18 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         const validation = validateConfigCandidate({ ...config, providers: { ...config.providers, [name]: candidate } });
         if (!validation.ok) { replayError = validation.error; return; }
       }
-      commitProviderPatch(config, () => {
-        config.providers[name] = candidate;
-      }, deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode);
+      const previousOwnership = passiveProviderOwnership(config.providers[name]);
+      try {
+        commitProviderPatch(config, () => {
+          config.providers[name] = candidate;
+        }, deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode);
+      } finally {
+        // Persistence may rebase the row or publish before throwing. Compare the resulting
+        // live owner under the lock, after rollback when the save did not publish.
+        if (!isDeepStrictEqual(previousOwnership, passiveProviderOwnership(config.providers[name]))) {
+          clearPassiveKeyLimits(name);
+        }
+      }
     });
     if (replayError !== undefined) return jsonResponse({ error: replayError }, 409);
     reconcileLiveStateStores();
@@ -1797,7 +1784,11 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     });
   }
 
+  if (url.pathname === "/api/providers/openrouter-endpoints" && req.method === "GET") {
+    return (await import("./openrouter-endpoints-route")).handleOpenRouterEndpointsRoute(ctx);
+  }
   if (url.pathname === "/api/providers/test-completion" && req.method === "POST") return (await import("./provider-completion-test")).handleProviderCompletionTestRoute(ctx);
+  if (url.pathname === "/api/providers/probe-capabilities" && req.method === "POST") return (await import("./provider-capability-probe")).handleProviderCapabilityProbeRoute(ctx);
 
   // Lightweight connectivity probe: perform the provider's live /models fetch DIRECTLY and
   // report only real upstream evidence. The catalog aggregate (fetchAllModels) deliberately
@@ -1829,20 +1820,28 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       return jsonResponse(await probeJevDecisionProvider(config, name, { signal: req.signal }));
     }
     if (prov.liveModels === false) {
-      // A static catalog has no live discovery endpoint to test. This is neither
-      // positive connectivity evidence nor an outage, and it must stay before
-      // credential resolution/network access for providers such as Antigravity.
-      return jsonResponse({ applicable: false, reason: "static_catalog", latencyMs: 0 });
+      // No live discovery endpoint. Only Vertex ADC still has a credential to verify; every other
+      // static catalog must stay before credential resolution/network access (e.g. Antigravity).
+      const { staticCatalogConnectionTest } = await import("./static-catalog-probe");
+      return jsonResponse(await staticCatalogConnectionTest(name, prov, req.signal));
     }
+    if (prov.adapter === "agy-acp") return jsonResponse(await (await import("../../adapters/agy-acp/live-models")).testAgyProvider(prov));
     const { buildModelsRequest, getModelsOAuthAccessSnapshot, resolveModelsAuthToken } = await import("../../oauth");
     const antigravity = effectiveGoogleMode(name, prov) === "cloud-code-assist";
     const snapshot = prov.authMode === "oauth" && mayResolveModelsOAuth(name, config.providers[name])
       ? await getModelsOAuthAccessSnapshot(name, prov).catch(() => undefined)
       : undefined;
-    const apiKey = prov.authMode === "oauth" ? snapshot?.accessToken : await resolveModelsAuthToken(name, prov);
-    if (prov.authMode === "oauth" && !apiKey) {
+    const vertexDeadline = effectiveGoogleMode(name, prov) === "vertex" ? vertexDiscoveryDeadline(req.signal) : undefined;
+    let vertexAuth: VertexDiscoveryAuth | undefined;
+    const apiKey = prov.authMode === "oauth"
+      ? snapshot?.accessToken
+      : vertexDeadline
+        ? (vertexAuth = await resolveVertexDiscoveryAuth(prov, vertexDeadline))?.token
+        : await resolveModelsAuthToken(name, prov);
+    if ((prov.authMode === "oauth" || effectiveGoogleMode(name, prov) === "vertex") && !apiKey) {
       return jsonResponse({ ok: false, latencyMs: 0, error: "static catalog only — upstream not verified (not logged in)" });
     }
+    if (prov.adapter === "m365-copilot") return (await import("./m365-copilot-provider-probe")).probeM365CopilotProvider(name, prov, snapshot, req.signal);
     if (prov.adapter === "zed") return (await import("./zed-provider-probe")).probeZedProvider(prov, apiKey, snapshot?.providerUserId);
     if (prov.adapter === "cursor") {
       const started = Date.now();
@@ -1896,29 +1895,29 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     if (antigravity && !project) {
       return jsonResponse({ ok: false, latencyMs: 0, error: "Antigravity project unavailable — re-run `ocx login google-antigravity`" });
     }
-    const { method, url: modelsUrl, headers } = buildModelsRequest(prov, apiKey, name, {
-      oauthApiBaseUrl: snapshot?.apiBaseUrl, workbuddy: snapshot?.workbuddy,
-    });
+    const { method, url: modelsUrl, headers } = buildVertexProviderModelsRequest(name, prov, apiKey)
+      ?? buildModelsRequest(prov, apiKey, name, { oauthApiBaseUrl: snapshot?.apiBaseUrl, workbuddy: snapshot?.workbuddy });
     const discovery = resolveProviderModelDiscovery(name, prov);
     const started = Date.now();
     try {
       // Same canonical-URL TUN transparency as catalog discovery: the registry's
       // own fixed discovery URL survives purely-benchmark (Clash/Surge/Mihomo
       // fake-IP) DNS without proxy env.
-      const outboundDependencies = { isCanonicalUrl: isRegistryModelDiscoveryUrl,
-        beforeSend: () => prov.authMode !== "oauth" || (mayResolveModelsOAuth(name, config.providers[name])
+      const outboundDependencies = (requestUrl: string) => ({ isCanonicalUrl: isRegistryModelDiscoveryUrl,
+        beforeSend: () => (!vertexAuth || vertexDiscoveryAuthIsCurrent(prov, vertexAuth, headers, requestUrl))
+          && (prov.authMode !== "oauth" || (mayResolveModelsOAuth(name, config.providers[name])
           && modelsOAuthTargetMatches(name, config.providers[name], authorizedTarget)
-          && (name !== "anthropic2" || new URL(modelsUrl).href === authorizedTarget)) };
+          && (name !== "anthropic2" || new URL(requestUrl).href === authorizedTarget))) });
       const res = method === "POST"
         ? await providerOutboundPost(name, prov, modelsUrl, {
           headers,
           body: JSON.stringify({ project }),
           signal: AbortSignal.timeout(8000),
-        }, outboundDependencies)
+        }, outboundDependencies(modelsUrl))
         : await providerOutboundGet(name, prov, modelsUrl, {
           headers,
-          signal: AbortSignal.timeout(8000),
-        }, outboundDependencies);
+          signal: vertexDeadline ?? AbortSignal.timeout(8000),
+        }, outboundDependencies(modelsUrl));
       const latencyMs = Date.now() - started;
       const redirectError = await providerRedirectError(res, modelsUrl);
       if (redirectError) {
@@ -1929,6 +1928,9 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         });
       }
       if (!res.ok) {
+        if (isXaiGrokOAuth(name, prov) && await readXaiLegacyPrivacyError(res)) {
+          return jsonResponse({ ok: false, latencyMs, error: XAI_LEGACY_PRIVACY_MESSAGE });
+        }
         try {
           void res.body?.cancel().catch(() => undefined);
         } catch {
@@ -1936,7 +1938,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         }
         return jsonResponse({ ok: false, latencyMs, error: `upstream model discovery returned ${res.status}` });
       }
-      const bounded = await readBoundedDiscoveryJson(res, discovery.maxResponseBytes);
+      const vertexFirstPage = vertexDeadline ? countDiscoveryResponseBytes(res) : undefined;
+      const bounded = await readBoundedDiscoveryJson(vertexFirstPage?.response ?? res, discovery.maxResponseBytes);
       if (!bounded.ok) {
         return jsonResponse({
           ok: false,
@@ -1950,23 +1953,27 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       if (antigravity && !ccaModels) {
         return jsonResponse({ ok: false, latencyMs, error: "upstream CCA model discovery returned an unexpected shape" });
       }
+      const listing = !ccaModels && vertexDeadline
+        ? await collectVertexPublisherModelPages(modelsUrl, bounded.value,
+          { ...discovery, firstPageBytes: vertexFirstPage?.bytes(), signal: vertexDeadline },
+          (pageUrl, signal) => providerOutboundGet(name, prov, pageUrl, { headers, signal }, outboundDependencies(pageUrl)))
+        : { ok: true as const, value: bounded.value };
+      if (!listing.ok) return jsonResponse({ ok: false, latencyMs, error: `upstream Vertex model listing is incomplete: ${listing.diagnostic}` });
       // OpenAI-style lists (and Together top-level arrays) use the same validation/dedupe/filter
       // as catalog discovery. Google AI Studio parses the native `models[]` envelope and filters to
       // `generateContent`, while other providers fall back to generic envelope rows if they return `models[]`.
-      const record = bounded.value !== null && typeof bounded.value === "object" && !Array.isArray(bounded.value)
-        ? bounded.value as Record<string, unknown>
+      const record = listing.value !== null && typeof listing.value === "object" && !Array.isArray(listing.value)
+        ? listing.value as Record<string, unknown>
         : undefined;
-      const isAiStudio = effectiveGoogleMode(name, prov) === "ai-studio";
-      const googleAiStudio = !ccaModels && isAiStudio
-        ? extractGoogleAiStudioModelItems(bounded.value, discovery.maxModels)
+      const googleNative = !ccaModels
+        ? extractGoogleNativeModelItems(name, prov, listing.value, discovery.maxModels)
         : undefined;
       const extracted = ccaModels
         ? undefined
-        : googleAiStudio?.ok
-        ? googleAiStudio
-        : Array.isArray(bounded.value) || Array.isArray(record?.data)
-        ? extractProviderModelItems(bounded.value, discovery)
-        : extractModelEnvelopeRows(bounded.value, discovery.maxModels, ["models"]);
+        : googleNative
+        ?? (Array.isArray(listing.value) || Array.isArray(record?.data)
+          ? extractProviderModelItems(listing.value, discovery)
+          : extractModelEnvelopeRows(listing.value, discovery.maxModels, ["models"]));
       if (extracted && !extracted.ok) {
         return jsonResponse({
           ok: false,
@@ -2028,7 +2035,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     // Deleting still succeeds; the response names the shadow-call target left without a provider.
     const shadowDependency = shadowInterceptProviderDependency(config, name);
     const droppedCustomModels = removeProviderWithGcpCredentials(config, name, fallbackDefault, save);
-    await replaceProviderAccountSet(name, null);
+    await releaseRemovedProviderCredentials(config, name);
     reconcileLiveStateStores();
     const { clearModelCache: clearCache } = await import("../../codex/model-cache");
     clearCache(name);
@@ -2153,8 +2160,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     return jsonResponse({ error: "provider string and enabled boolean are required" }, 400);
   }
 
-  // Complete GUI picker presets, derived from the canonical provider registry. The GUI is a
-  // standalone Vite package, so it consumes this runtime view instead of importing repo-root src.
+  // The standalone Vite GUI consumes these canonical registry presets through the API.
   if (url.pathname === "/api/provider-presets" && req.method === "GET") {
     return jsonResponse({ providers: deriveProviderPresets() });
   }

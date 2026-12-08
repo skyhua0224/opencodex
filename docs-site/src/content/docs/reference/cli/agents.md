@@ -76,14 +76,15 @@ ocx agent sidecar web --model gpt-5.6-luna
 ocx agent sidecar web --enabled off
 ```
 
-`--enabled off` is the same switch as the Dashboard's Off row: OpenCodex stops running the
-sidecar and the Codex integration writes `web_search = "disabled"` into `~/.codex/config.toml`,
-which is what lets an MCP search server be the only search path. `--enabled on` removes that
-marker-owned line again. When the save actually moves the switch, the command reports the
-Codex-side write it triggered (`codexWebSearch` in `--json`, a trailing `Codex config:` line
-otherwise) and points at `ocx sync` when it could not happen; a save that leaves the switch
-where it was has nothing to report and prints no `Codex config:` line. The flag works for
-`vision` too.
+For the web-search sidecar, `--enabled off` is the same switch as the dashboard's Off row:
+OpenCodex stops running the sidecar and the Codex integration writes `web_search = "disabled"`
+into `~/.codex/config.toml`, allowing an MCP search server to be the only search path.
+`--enabled on` removes that marker-owned line. A save that actually changes the switch reports
+the attempted native Codex application in `codexWebSearch` with `--json`, or a trailing
+`Codex config:` line otherwise. A successful receipt confirms the rewrite. A saved setting
+whose native application was deferred or refused reports the reason and the applicable next
+step, such as `ocx sync`; inspect that reason before retrying. An unchanged save has no native
+write to report and prints no `Codex config:` line. The enablement flag also works for `vision`.
 
 ### Injection defaults and sidecar runtime settings
 
@@ -171,9 +172,9 @@ An ignored subagent field does not remove a valid main cap. `ocx effort clear` c
 while retaining the separate injection-effort setting. See [Sub-agent surfaces](/guides/sub-agent-surface/)
 for the request surfaces where caps apply.
 
-### `ocx v2 <status|on|off|mode <v1|default|v2>|keep-native-v1 <on|off>|threads <n>|mode-hint <text|--clear>>`
+### `ocx v2 <status|on|off|mode <v1|default|v2|v2-plaintext>|model-mode <model> <v1|v2|v2-plaintext|default>|keep-native-v1 <on|off>|threads <n>|mode-hint <text|--clear>>`
 
-Manage the Codex `multi_agent_v2` feature flag and the three-state multi-agent surface mode.
+Manage the Codex `multi_agent_v2` feature flag and the multi-agent surface mode.
 These operate locally by default. `--live` uses the selected running proxy with no
 local fallback; both targets support `--json`. Re-read status on the same target
 after a change and distinguish stored settings from new-session behavior.
@@ -183,9 +184,12 @@ after a change and distinguish stored settings from new-session behavior.
 | `status` (default) | Report the current v2 flag, multi-agent mode, and thread concurrency. |
 | `on` | Enable the global `multi_agent_v2` feature; local changes resync the catalog. Rejected while the v2 hybrid pin is active because the global override would defeat it. |
 | `off` | Disable the `multi_agent_v2` feature and resync the catalog. |
-| `mode v1` | Force all models to v1, disable native v2, and preserve the active thread limit. |
-| `mode default` | Respect upstream model surface pins. |
-| `mode v2` | Force models to v2 and preserve the active thread limit. With `keep-native-v1` off, enable global native v2; with it on, disable the global override and use catalog pins. |
+| `mode v1` | Force every model without its own `model-mode` entry to v1, disable native v2, and preserve the active thread limit. |
+| `mode default` | Respect upstream model surface pins for every model without its own `model-mode` entry. |
+| `mode v2` | Force every model without its own `model-mode` entry to v2 and preserve the active thread limit. With `keep-native-v1` off, enable global native v2; with it on, disable the global override and use catalog pins. |
+| `mode v2-plaintext` | Force every model without its own `model-mode` entry to v2 through catalog pins with the global override off and enable experimental plaintext task delivery. Requires `--acknowledge-plaintext-agent-messages`. |
+| `model-mode <model> v1\|v2\|v2-plaintext` | Give one catalog model its own surface; every other model keeps following `mode`. `v1` also turns the global V2 override off (refused under `mode default` while that override is on). `v2-plaintext` requires `--acknowledge-plaintext-agent-messages`. |
+| `model-mode <model> default` | Remove the model's entry so it follows `mode` again. |
 | `keep-native-v1 on\|off` | Under `mode v2`, keep ChatGPT-native models on v1 and routed models on v2. Enabling it disables the global V2 override before catalog sync. |
 | `threads <n>` | Set the active v1/v2 thread limit to an integer of at least 1. |
 | `mode-hint <text>` | Set the Proactive delegation hint (Ultra mode) for every model and effort. |
@@ -197,6 +201,8 @@ ocx v2 mode v1
 ocx v2 mode default
 ocx v2 on
 ocx v2 threads 16
+ocx v2 model-mode opencode-go/deepseek-v4.1-flash v2
+ocx v2 model-mode opencode-go/deepseek-v4.1-flash default
 ocx v2 mode-hint "Proactive multi-agent delegation is active."
 ocx v2 mode-hint --clear
 ```
@@ -209,6 +215,10 @@ running sessions keep their pinned surface.
 Codex resolves an enabled global `multi_agent_v2` override before the selected model's catalog
 pin. The hybrid `keep-native-v1` contract therefore keeps that global override off; otherwise a
 native row stamped `v1` would still start on V2 and produce backend-encrypted child tasks.
+A `model-mode` entry set to `v1` is the same kind of pin and follows the same rule: `on` is rejected
+while one is stored, and `status` lists every entry. Model ids are catalog ids, matched exactly or,
+for a routed id, in its raw or encoded spelling; an id that matches no catalog model is stored and
+reported, since it changes nothing until that model appears.
 
 `mode-hint` writes `features.multi_agent_v2.multi_agent_mode_hint_text` in Codex's
 `$CODEX_HOME/config.toml` even when `multi_agent_v2` is currently disabled. The
@@ -218,8 +228,9 @@ codex-rs's effort-derived multi-agent policy, so any model and any reasoning eff
 receives the Proactive delegation prompt. It does **not** change reasoning effort
 itself. A missing argument or a whitespace-only value is rejected; only `--clear`
 removes the hint. The Subagents dashboard's Ultra mode **on** toggle has a stricter
-gate: it requires the native feature to be enabled with an explicit v2 surface
-(`ocx v2 mode v2`); `ocx v2 on` alone does not satisfy that dashboard gate.
+gate: it requires either an enabled native feature with an explicit v2 surface
+(`ocx v2 mode v2`), or `v2-plaintext`, which uses catalog pins with the global
+override off. `ocx v2 on` alone does not satisfy that dashboard gate.
 
 #### Explicit v2 target and outcome
 
@@ -469,9 +480,9 @@ Inspect proxy requests, usage, storage, memory, and debug data. The direct alias
 
 | Alias | Equivalent resource |
 | --- | --- |
-| `ocx logs [filters] [--follow] [--json|--jsonl|--events]` | `ocx observe logs` |
-| `ocx usage [--range <today|1d|7d|30d|all>] [--since <timestamp> --until <timestamp>] [--surface <all|codex|claude|grok>] [--provider <name>] [--model <id>] [--api-key-id <id>] [--search <text>] [--top <1-1000>] [--json]` | `ocx observe usage` |
-| `ocx usage compare [--range <today|1d|7d|30d>] [--json]` | `ocx observe usage compare` |
+| `ocx logs [filters] [--follow] [--json\|--jsonl\|--events]` | `ocx observe logs` |
+| `ocx usage [--range <today\|1d\|7d\|30d\|all>] [--since <timestamp> --until <timestamp>] [--surface <all\|codex\|claude\|grok>] [--provider <name>] [--model <id>] [--api-key-id <id>] [--search <text>] [--top <1-1000>] [--json]` | `ocx observe usage` |
+| `ocx usage compare [--range <today\|1d\|7d\|30d>] [--json]` | `ocx observe usage compare` |
 | `ocx storage [--json]` | `ocx observe storage` |
 | `ocx memory [--json]` | `ocx observe memory` |
 
@@ -569,10 +580,12 @@ maximum; unavailable values fail active speed filters. Protocol none includes
 absent or invalid traces. Conversation matching uses the same hash-aware IDs as
 ordinary logs. Interception selects string-valued rewrite markers.
 
-Unknown/repeated/conflicting flags, invalid bounds, and follow/events fail before
-discovery. Malformed, oversized or failed reads are nonzero, not empty results.
-To reduce response size, reduce the scan limit; reducing output limit does not
-change the fetch. For streaming use the separate follow forms below.
+Unknown, repeated or conflicting flags, invalid bounds, and unsupported follow/events options
+are refused before discovery: they write an error to stderr and exit 2. Operational failures,
+including discovery failures and malformed, oversized, refused or transport-failed reads, write
+an error to stderr and exit 1. These failures are not zero values or empty results.
+To reduce response size, reduce the scan limit; reducing output limit does not change the fetch.
+For streaming use the separate follow forms below.
 
 ### Search usage model rows
 
@@ -592,6 +605,8 @@ An explicit blank query (`--search=`) selects the top-100 view; omitting search
 preserves the existing output. Exact `--provider`/`--model` still scope the
 underlying report. Search does not broaden selected-key or connected-client
 self scope and is never sent as a new Hub API query parameter.
+
+OpenViking clients can send the `originator` HTTP header with `openviking-vlm`, `openviking-planner`, or `vikingbot`. The `apps` array in `ocx usage --json` reports usage for each label.
 
 `ocx usage --top 25` (also `ocx observe usage --top 25`) sets the human model table limit to an integer from 1 to 1000. The default is 10, or 100 with `--search`; the limit applies after search filtering. It changes local display only: report totals, provider/account rows and API parameters stay unchanged. With `--json`, a valid `--top` is ignored; JSON retains its existing full report or 100-row search view. Invalid limits return exit 2 before fetching.
 
@@ -810,7 +825,7 @@ about a newly selected key.
 
 Transcription requires a nonempty regular file of at most 25,000,000 bytes with a
 30-second local read limit, and a multipart body capped at 32 MiB. Models are
-gpt-4o-transcribe, gpt-4o-mini-transcribe or whisper-1, subject to target support.
+`gpt-4o-transcribe`, `gpt-4o-mini-transcribe` or `whisper-1`, subject to target support.
 Upload/response share 130 seconds; response is capped at 2 MiB. Success returns
 only `{text}`, including empty text, with exact-key redaction. Failure leaves
 stdout empty and prints fixed stderr/nonzero; no JSON error envelope or raw body.
@@ -1186,14 +1201,15 @@ ocx system settings --stream-mode eager-relay
 ```
 
 Additional system booleans take on/off: `--show-codex-credits`, `--account-picker`,
-`--main-account-hard-lock`, `--ultra-fast-tier`, and `--fast-rows`. They write only
+`--main-account-hard-lock`, `--ultra-fast-tier`, `--fast-rows`, and `--reserve`. They write only
 explicit fields and may combine with existing system options. Showing credits is
 a display preference, not paid-credit opt-in; system Ultra Fast is separate from
-provider Fast.
+provider Fast. `--reserve` controls Luna Reserve compatibility independently of
+`--desktop-authless` and grants no upstream entitlement.
 
 Ultra Fast is an opt-in setting, default off. With `--ultra-fast-tier on`, the
-generated catalog adds the Ultrafast speed choice to native `gpt-6-astra` and
-`gpt-6.1-sol` (including account-bound rows), so the Codex picker offers it next to
+generated catalog adds the Ultrafast speed choice to native `gpt-6-astra`,
+`gpt-6.1-sol`, `gpt-6.2-astra` and `gpt-6.2-sol` (including account-bound rows), so the Codex picker offers it next to
 Fast. Ultrafast requires an eligible ChatGPT plan; the catalog cannot check that,
 so turn the setting on only if your plan includes it. Other models and the default
 speed are unchanged.

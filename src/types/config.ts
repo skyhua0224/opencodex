@@ -1,13 +1,27 @@
 import type { OcxProviderConfig } from "./provider";
-import type { CodexAccount } from "./accounts";
+import type { CodexAccount, CodexAccountLoginConfig } from "./accounts";
 import type { AnthropicAccountPoolConfig, OcxAccountPoolRotationStrategy } from "./anthropic-account-pool";
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import type { OcxFallbackConfig } from "./fallback";
+import type { MultiAgentMode, MultiAgentModelMode } from "./multi-agent";
 import type { OcxTelemetryConfig } from "./telemetry";
 import type { OcxClaudeCodeToolLoadingConfig } from "./claude-tool-loading";
+import type { OcxClaudeClassifierEffort, OcxClaudeRemoteHostConfig } from "./claude-code-options";
+import type { OcxLinkHomeConfig, OcxLinkTransportConfig } from "./link";
+import type { OcxRoutingProfileConfig } from "./routing-profile";
+import type { OcxComboSpeedTier } from "./combo-speed-tier";
+import type { OcxWebSearchSidecarConfig } from "./web-search-sidecar";
 export type { AnthropicAccountPoolConfig, AnthropicModelRoute, OcxAccountPoolRotationStrategy, OcxAccountPoolQuotaWindow } from "./anthropic-account-pool";
 export type { OcxFallbackConfig, OcxFallbackDeviceConfig, OcxFallbackKind, OcxFallbackSwitches } from "./fallback";
 export type { OcxClaudeCodeToolLoadingConfig } from "./claude-tool-loading";
+export type { OcxComboSpeedTier } from "./combo-speed-tier";
+export type { OcxWebSearchSidecarConfig } from "./web-search-sidecar";
+export type { OcxClaudeClassifierEffort, OcxClaudeRemoteHostConfig } from "./claude-code-options";
+export type {
+  OcxRoutingUnknownEvidenceMode, OcxRoutingProfileCandidate, OcxRoutingProfileRequirements, OcxRoutingProfileOptimize,
+  OcxRoutingUnknownCostCapMode, OcxRoutingProfileLimits, OcxRoutingProfileUnknownEvidence,
+  OcxRoutingProfileCompatibilitySuite, OcxRoutingProfileCompatibility, OcxRoutingProfileConfig,
+} from "./routing-profile";
 
 /** Public inference API exposure. Responses and Chat Completions are always served. */
 export interface OcxApiSurfacesConfig {
@@ -16,6 +30,8 @@ export interface OcxApiSurfacesConfig {
    * `claudeCode.enabled !== false`"; a present non-boolean value disables the surface.
    */
   messages?: { enabled?: boolean };
+  /** Gemini-compatible routes. The surface is open by default. */
+  gemini?: { enabled?: boolean };
 }
 
 /** Protocol delivery policy (devlog/_plan/260924_protocol_first_class). */
@@ -40,6 +56,8 @@ export interface OcxProtocolsConfig {
      * answered through the direct encoders, with no internal Responses body in either direction.
      */
     antigravityDirect?: boolean;
+    /** Preserve native Gemini payloads for concrete Antigravity OAuth routes on /v1beta. Default off. */
+    geminiNativeAntigravity?: boolean;
     /** Compare the dispatch plan with the observed path; never sends a second request. */
     shadowPlan?: boolean;
   };
@@ -54,6 +72,13 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
   /** Route the standalone Claude Code CLI through the first-party intercept (settings.json env).
    * Independent of Desktop's first-party mode. Absent/false = off. */
   cliFirstParty?: boolean;
+  /**
+   * Extra Claude Code config directories (`CLAUDE_CONFIG_DIR` homes) the operator registered so
+   * the Connections view reports each one. Read-only: OpenCodex never writes them and never
+   * discovers homes on disk; the first-party toggle keeps acting on the default home only.
+   * Absolute paths or `~/`-relative paths; anything else is ignored.
+   */
+  extraConfigDirs?: string[];
   /**
    * Opt-in relocation of supported trailing Claude harness notices from system instructions
    * to a user input message on translated routes. Changes the Desktop cache-key prefix.
@@ -92,8 +117,8 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
   modelMap?: Record<string, string>;
   /**
    * Explicit classifier model for Claude Code Auto Mode safety checks (e.g. "RelayA/claude-opus-5").
-   * When unset, bare classifier requests check modelMap, then same-provider affinity from
-   * `claudeCode.model`, then compatible Anthropic-adapter providers, and finally fallbacks.
+   * Applies to Stage 2 / general classifier turns and serves as fallback for Stage 1 when
+   * `classifierStage1` is unset.
    */
   classifierModel?: string;
   /**
@@ -101,6 +126,22 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
    * classifier route is not available.
    */
   classifierFallbacks?: string[];
+  /**
+   * Optional Stage-1 (fast screen) target for Claude Code Auto Mode 2-stage classifier requests:
+   * a qualified `provider/model` route, or `"native"` to pass Stage 1 through natively to Anthropic.
+   * When unset, Stage 1 falls back to `classifierModel` / `classifierFallbacks`.
+   */
+  classifierStage1?: string;
+  /**
+   * Optional reasoning/thinking effort override for Stage-2 / general Auto Mode classifier turns.
+   * `"none"` disables thinking; other levels set `output_config.effort`.
+   */
+  classifierEffort?: OcxClaudeClassifierEffort;
+  /**
+   * Optional reasoning/thinking effort override for Stage-1 (fast screen) Auto Mode classifier turns.
+   * When unset, Stage 1 keeps the inbound request's own thinking settings.
+   */
+  classifierStage1Effort?: OcxClaudeClassifierEffort;
   /**
   * Inject ANTHROPIC_BASE_URL etc. into the macOS user domain via `launchctl setenv`
   * so plain `claude` commands route through the proxy without `ocx claude`. Reverted
@@ -185,6 +226,12 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
     port?: number;
     /** First-party Desktop Code-tab picker injection; unset enables it when eligible. */
     picker?: boolean;
+    /**
+     * Route desktop-entrypoint Claude Code requests (`claude-desktop`, `claude-desktop-3p`,
+     * `local-agent`) through CLI first-party intent when `desktopMode` is not `first-party`.
+     * Defaults to true on headless Linux hosts (no DISPLAY/WAYLAND_DISPLAY) and false elsewhere.
+     */
+    routeRemoteDesktopAsCli?: boolean;
     modelMap?: Record<string, string>;
   };
   /**
@@ -241,6 +288,11 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
    * provider-wide disabledModels; other clients are unaffected.
    */
   desktopModelVisibility?: OcxClaudeDesktopModelVisibility;
+  /**
+   * Host-less remote Linux/macOS SSH targets provisioned for 1P Claude intercept
+   * via reverse SSH tunnel (`ocx claude remote`).
+   */
+  remoteHosts?: OcxClaudeRemoteHostConfig[];
 }
 
 /** `include`: only `routes` (new models hidden). `exclude`: all but `routes` (new models listed). */
@@ -461,7 +513,7 @@ export interface OcxRemoteGuiConfig {
   allowInsecureHttp?: boolean;
 }
 
-export type OcxConnectedClientId = "codex" | "claude";
+export type OcxConnectedClientId = "codex" | "claude" | "claude-desktop" | "grok" | import("../clients/client-ids").ExportClientId;
 
 /**
  * Redaction policy for management and CLI projections (#3859).
@@ -481,11 +533,6 @@ export interface OcxPrivacyConfig {
    * those accounts.
    */
   maskEmails?: boolean;
-}
-
-export interface OcxLinkTransportConfig {
-  tunnelPort: number;
-  linkId: string;
 }
 
 export interface OcxClientConnectionConfig {
@@ -527,9 +574,9 @@ export interface OcxClientConnectionConfig {
   };
 }
 
-export interface OcxConfig {
+export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
   /** Experimental macOS app-server stdout shim; absent or false disables it. */
-  chatgptDesktop?: { appServerShim?: boolean };
+  chatgptDesktop?: { appServerShim?: boolean; spendCredits?: boolean };
   port: number;
   /** Runtime topology role. Absence preserves the historical standalone behavior. */
   runtimeRole?: OcxRuntimeRole;
@@ -581,7 +628,8 @@ export interface OcxConfig {
   defaultProvider: string;
   /** Persisted state for newly discovered provider models (#2464). Absent keeps legacy "on" behavior. */
   modelDiscovery?: {
-    newModelPolicy?: "on" | "off";
+    /** `admit` appends arrivals to custom provider selections (#8236); default `on`. */
+    newModelPolicy?: "on" | "off" | "admit";
     knownModels?: Record<string, {
       ids: string[];
       removed: string[];
@@ -589,7 +637,14 @@ export interface OcxConfig {
       /** Consecutive successful discoveries in which an active id was absent. */
       missing?: Record<string, number>;
     }>;
-    recentArrivals?: Record<string, Array<{ id: string; at: string }>>;
+    recentArrivals?: Record<string, Array<{
+      id: string;
+      at: string;
+      /** Appended to the provider's custom selection by the `admit` policy. */
+      admitted?: boolean;
+      /** Whether the `off` policy disabled it; absent on rows recorded before #8236. */
+      disabledByPolicy?: boolean;
+    }>>;
   };
   /** Enable the shipped model alias patterns for providers without an override. */
   defaultModelAliases?: boolean;
@@ -668,6 +723,13 @@ export interface OcxConfig {
   googleAntigravityStaticCatalogVersion?: 1 | 2;
   /** Claude Code inbound + launcher settings. */
   claudeCode?: OcxClaudeCodeConfig;
+  /** Opt-in weekly reserve for explicitly marked caller-forward Claude subscription turns. */
+  subscriptionReserve?: {
+    enabled?: boolean;
+    soft?: number;
+    hard?: number;
+    targets?: string[];
+  };
   /**
    * Which public inference APIs this proxy serves. Read only through
    * `resolveApiSurfaceSettings` in `src/protocols/settings.ts`, which fails closed on a
@@ -785,6 +847,11 @@ export interface OcxConfig {
    */
   grokExcludedModels?: string[];
   /**
+   * Provider names the dashboard's suggested combos leave out (Combos page). View-only:
+   * existing combos that name one keep routing to it.
+   */
+  comboSuggestionExcludedProviders?: string[];
+  /**
    * When true, OpenAI-routed requests include `service_tier: "priority"` (fast inference).
    * When false, service_tier is stripped so requests use default speed.
    * Undefined = passthrough (don't modify what the client sends).
@@ -835,6 +902,8 @@ export interface OcxConfig {
   subagentEffortCap?: string;
   /** Global model effort overrides, after provider model/wide pins; none means omission. */
   modelPinnedEfforts?: Record<string, string>;
+  /** Optional summary instructions for proxy-generated compaction only (manual and automatic). */
+  compactionAdditionalInstructions?: string;
   compactionRouting?: {
     model: string;
     /** Incoming model allowlist: exact selectors or provider/*; omitted means all models. */
@@ -850,12 +919,15 @@ export interface OcxConfig {
    * Unknown windows use maxTokens alone; overflow is archived locally with a path notice.
    * Native and opaque compaction output keep their existing protocols. */
   reasoningRetention?: { enabled?: boolean; maxContextPercent?: number; maxTokens?: number };
-  /** Canonical ChatGPT reasoning replay allowances; both default off. */
-  nativeReasoningRetention?: { modelSwitch?: boolean; accountSwitch?: boolean };
+  nativeReasoningRetention?: { modelSwitch?: boolean; accountSwitch?: boolean }; // canonical ChatGPT reasoning replay allowances; both default off
   /** Per-root fan-out ceilings (src/lib/workflow-budget.ts); omitted fields keep 8 / 256 / 64. */
   workflowBudget?: { maxConcurrentChildren?: number; maxPhysicalSends?: number; maxDistinctChildren?: number };
-  /** Explicit opt-in; resumes Observe only using an existing trusted certificate and endpoints. */
-  desktopCompatibility?: { startOnProxyStart: boolean };
+  routedCatalogDefaults?: import("./routed-catalog-defaults").OcxRoutedCatalogDefaultsConfig; // #6872; provider/model declarations win
+  /**
+   * Explicit opt-in; resumes Observe using an existing trusted certificate and endpoints.
+   * `routedProviderUnlock` then corrects the Desktop usage gate while another provider has usage.
+   */
+  desktopCompatibility?: { startOnProxyStart: boolean; routedProviderUnlock?: boolean };
   /**
    * Destination model for Codex's own memory pipeline, per phase
    * (src/server/responses/memory-models.ts).
@@ -914,6 +986,12 @@ export interface OcxConfig {
    model?: string;
    /** Optional override of intercepted source-model prefixes (default: gpt-6-luna, gpt-5.6-luna). */
    sourceModels?: string[];
+   /**
+    * Optional map from provider id to helper model (#9096). When set, an intercepted helper call
+    * goes to the model mapped to the provider its conversation's last ordinary turn was routed to.
+    * Unknown conversations, unmapped providers and unavailable mapped models keep `model`.
+    */
+   followConversation?: Record<string, string>;
  };
   /**
    * Global auto-review (approval reviewer) selector for every catalog row, written by the
@@ -937,12 +1015,18 @@ export interface OcxConfig {
    */
   blockedModelRedirects?: Record<string, string>;
   /**
-   * 3-state multi-agent surface override:
-   * - "v1": force ALL models to v1 surface (override upstream pins)
-   * - "default" | undefined: respect upstream model pins (sol/terra=v2, luna=v1, rest=codex flag)
-   * - "v2": force ALL models to v2 surface (override upstream pins)
+   * Hard denylist of resolved destinations this proxy refuses to route.
+   *
+   * Evaluated after `blockedModelRedirects`, at the point a route becomes concrete, so an
+   * alias, combo child, policy candidate, sub-agent fallback, compact/helper call and a
+   * hand-written `provider/model` selector are all refused with one stable 403.
+   * `disabledModels` is presentation (what the catalog shows); this is permission (what the
+   * proxy will run). Entries take `provider/model`, the Codex-facing one-slash slug, or a
+   * bare native id. Unset or empty by default.
    */
-  multiAgentMode?: "v1" | "default" | "v2";
+  deniedModels?: string[];
+  /** Multi-agent surface override; mode selection and consent follow MultiAgentMode. */
+  multiAgentMode?: MultiAgentMode;
   /**
    * Which revision of the sub-agent surface advisory this install has answered.
    * Absent means it has answered none. Written by the dashboard, never by a mode change.
@@ -951,8 +1035,17 @@ export interface OcxConfig {
   /**
    * When `multiAgentMode` is `"v2"`, keep ChatGPT-native catalog rows on v1.
    * Routed parents get v2 tools; Sol/Terra can still spawn Grok/Claude (issue #92).
+   * Stored but inactive under `"v2-plaintext"`, which pins ChatGPT-native rows on v2.
    */
   keepNativeChatGptOnV1?: boolean;
+  /**
+   * Per-model surface, keyed by catalog slug (bare native or "provider/model"). A listed model
+   * uses its own value for new sessions; every other model follows `multiAgentMode`.
+   * `"v2-plaintext"` pins the row v2 and compiles that model's native v2 collaboration
+   * messages to plaintext, with the same consent as the global mode. A `"v1"` entry needs the
+   * global `multi_agent_v2` feature off, because Codex resolves that before catalog pins.
+   */
+  multiAgentModeByModel?: Record<string, MultiAgentModelMode>;
   /** Experimental plaintext delivery for native v2 collaboration messages; disabled unless true. */
   plaintextV2AgentMessages?: boolean;
   /** Experimental, default-off ChatGPT recovery for encrypted V2 routed tasks. */
@@ -1067,10 +1160,12 @@ export interface OcxConfig {
    * can hold the connection silent for minutes on a large prompt before the first header arrives.
    */
   connectTimeoutMs?: number;
+  /** Opt-in (#7958): seconds (max 300) to wait for DNS after a pre-connect failure, then resend once. Unset or 0 is off. */ offlineResendWaitSec?: number;
   /** Graceful shutdown drain timeout (ms). Active turns are aborted after this deadline. Default 5000. */
   shutdownTimeoutMs?: number;
-  /** Advertise supports_websockets so Codex opens the WS endpoint. Default false; set true to opt in. */
-  websockets?: boolean;
+  /** Advertise supports_websockets so Codex opens the WS endpoint. Default false; set true to opt in. */ websockets?: boolean;
+  /** Accept the Responses WebSocket from linked Children over the Remote Link. Default false; needs websockets too. */ linkResponsesWebsocket?: boolean;
+  /** On a Remote Link Child: true keeps Codex on HTTP over the link even when the Home offers the link WebSocket. Default: follow the Home. */ linkResponsesWebsocketOptOut?: boolean;
   /** Experimental single-lane native OpenAI WebSocket steering; default off. */
   codexNativeSteering?: boolean;
   /** Experimental, default-off saved function-result injection on native multi-agent WebSockets. */
@@ -1101,6 +1196,10 @@ export interface OcxConfig {
    * non-loopback binds, whose admission token contract is unchanged.
    */
   codexDesktopAuthless?: boolean;
+  /** Luna Reserve (#4961): seeded once from `codexDesktopAuthless`, then independent (absent = off). Grants no entitlement. */
+  codexReserveEnabled?: boolean;
+  /** Internal marker recording that one-time seed. */
+  codexReserveMigration?: number;
   /**
    * Opt into Codex-owned client compaction while keeping OpenCodex routing. On an authenticated
    * loopback bind, inject the dedicated `opencodex` model provider instead of overriding the
@@ -1327,6 +1426,8 @@ export interface OcxConfig {
   codexPinnedTransientPolicy?: "hold" | "detour-new-threads";
   /** Opt-in: retain one Codex WebSocket per account and thread across turns. Default off. */
   codexWsReuseAcrossTurns?: boolean;
+  /** Opt-in native WS upload deltas; implies cross-turn reuse. Default off. */
+  codexWsIncrementalUpload?: boolean;
   /**
    * Opt-in provider-origin circuit threshold for proven pre-connection reachability failures.
    * Default 0 (disabled); range 0..20. The circuit never counts timeouts or HTTP responses.
@@ -1350,6 +1451,13 @@ export interface OcxConfig {
    * and every other destination are unchanged. Compression runs synchronously on the event loop.
    */
   upstreamRequestCompression?: "off" | "gzip" | "zstd";
+  /**
+   * Answer an ambiguous reset this proxy refuses to replay with a retryable 502 instead of 429.
+   * Codex retries 5xx but never 429; enabling this accepts a possible duplicate inference.
+   */
+  replayRefusalRetryable?: boolean;
+  /** Optional lossy shortening of historical native Codex images/tool text. */
+  upstreamHistorySlim?: "off" | "codex";
   /**
    * Opt-in ceiling, in bytes, on a decompressed INBOUND data-plane request body (#3573).
    *
@@ -1412,6 +1520,19 @@ export interface OcxConfig {
   /** Additional exact origins allowed for CORS (e.g. HTTPS or chrome-extension://<id>). Loopback origins are always allowed. */
   corsAllowOrigins?: string[];
   /**
+   * #8338, opt-in, standalone only: the one reverse proxy a dashboard may sit behind and still
+   * remember devices. `origin` is the exact https origin the browser uses; `proxyAddresses` are
+   * the proxy hop's own IP addresses as this process observes them (never a range); and
+   * `trustHeaders` names the forwarded headers that carry the browser's host and scheme (default:
+   * Host only, scheme from `origin`). Absent, Remember stays direct HTTPS or loopback only. Parsed by
+   * src/config/dashboard-trusted-proxy.ts; enforced in managementRequestOrigin (src/server/auth-cors.ts).
+   */
+  dashboardTrustedProxy?: {
+    origin: string;
+    proxyAddresses: string[];
+    trustHeaders?: Array<"x-forwarded-host" | "x-forwarded-proto">;
+  };
+  /**
    * OCX-11 fallback off: refuse model or provider fallback per scope, and record per-device local
    * fallback permission. Absent keeps every chain as it was. See src/routing/fallback-policy.ts.
    */
@@ -1448,6 +1569,8 @@ export interface OcxComboTarget {
    * target currently advertises; an explicit list must be non-empty.
    */
   reasoningEfforts?: OcxComboDefaultEffort[];
+  /** Additional speed modes this target may serve. Omitted targets in an explicit policy serve Normal only. */
+  speedTiers?: OcxComboSpeedTier[];
   /**
    * Operator-authored capability description sent only to the JEV decision
    * service for this target. The built-in model profile always applies.
@@ -1478,6 +1601,10 @@ export interface OcxComboTarget {
 
 export interface OcxComboConfig {
   targets: OcxComboTarget[];
+  /** Ordered failover advances only on confirmed target quota or billing exhaustion. */
+  quotaOnlyFallback?: boolean;
+  /** Require every failover destination to resolve to the original model ID. */
+  preserveFallbackModel?: boolean;
   /** Operator consent for metered targets on a loopback-only proxy. Default false; public listeners still require key consent. */
   allowMeteredTargets?: boolean;
   /** Ordered failover (default), round-robin, weighted random, least-used, or quota reset-window selection. */
@@ -1530,6 +1657,9 @@ export interface OcxComboConfig {
    */
   reasoningEffortMode?: OcxComboReasoningEffortMode;
   jevEffortMode?: import("./combo-jev-effort-mode").OcxComboJevEffortMode; // wire-effort owner on a `jev` combo; omitted = "decide"
+  capabilityPolicy?: import("./combo-capability-policy").OcxComboCapabilityPolicy; // omitted = "intersection"
+  contextWindowPolicy?: import("./combo-capability-policy").OcxComboContextWindowPolicy; // `union` only; omitted = "min"
+  onUnservable?: import("./combo-capability-policy").OcxComboOnUnservable; // `union` only; omitted = "degrade"
   /**
    * Disable image input even when every target supports it.
    * Omitted / `"auto"` keeps automatic capability derivation (default: enabled when
@@ -1578,96 +1708,6 @@ export interface OcxComboConfig {
   sessionPin?: import("../combos/jev-session-pin-config").JevSessionPinConfig | null;
 }
 
-export type OcxRoutingUnknownEvidenceMode = "allow" | "penalize" | "exclude";
-
-export interface OcxRoutingProfileCandidate {
-  provider: string;
-  model: string;
-}
-
-export interface OcxRoutingProfileRequirements {
-  /** Minimum model context window in tokens. */
-  minContextWindow?: number;
-  /** Minimum remaining quota headroom fraction (0..1). */
-  minQuotaHeadroom?: number;
-  tools?: boolean;
-  imageInput?: boolean;
-  structuredOutput?: boolean;
-  reasoningEffort?: string;
-  serviceTier?: string;
-  localOnly?: boolean;
-  remoteAllowed?: boolean;
-  /** Special encrypted Codex task readability (ChatGPT forward pool). */
-  encryptedCodexTasks?: boolean;
-}
-
-export interface OcxRoutingProfileOptimize {
-  latency?: number;
-  health?: number;
-  cost?: number;
-  quota?: number;
-}
-
-/**
- * Policy for the hard cost ceiling when a candidate has no finite cost
- * estimate. `"allow"` (default) preserves the documented dry-run contract:
- * the cap only excludes evidence known to exceed it, and the candidate's
- * `cost.capOutcome` is `"unknown-allowed"`. `"exclude"` makes the ceiling
- * fail-closed (`cost-limit-unknown` + `capOutcome: "unknown-excluded"`).
- */
-export type OcxRoutingUnknownCostCapMode = "allow" | "exclude";
-
-export interface OcxRoutingProfileLimits {
-  /** Hard per-request estimated-cost ceiling in USD. */
-  maxEstimatedCostUsd?: number;
-  /**
-   * How `maxEstimatedCostUsd` behaves when the estimate is unknown.
-   * Defaults to `"allow"` (eligible + `cost.capOutcome: "unknown-allowed"`);
-   * opt in to `"exclude"` for a true hard ceiling.
-   */
-  onUnknownCost?: OcxRoutingUnknownCostCapMode;
-}
-
-export interface OcxRoutingProfileUnknownEvidence {
-  capability?: OcxRoutingUnknownEvidenceMode;
-  health?: OcxRoutingUnknownEvidenceMode;
-  quota?: OcxRoutingUnknownEvidenceMode;
-  cost?: OcxRoutingUnknownEvidenceMode;
-}
-
-export interface OcxRoutingProfileCompatibilitySuite {
-  suiteId: string;
-  evidenceLayer: "protocol_conformance" | "live_route_compatibility";
-}
-
-export interface OcxRoutingProfileCompatibility {
-  requiredSuites?: OcxRoutingProfileCompatibilitySuite[];
-  minStatus?: "PROBED" | "VERIFIED";
-  maxEvidenceAgeMs?: number;
-  unknownEvidence?: OcxRoutingUnknownEvidenceMode;
-  degradedEvidence?: OcxRoutingUnknownEvidenceMode;
-}
-
-export interface OcxRoutingProfileConfig {
-  /**
-   * Explicit candidate allowlist (`provider/model` refs). No implicit
-   * expansion in v1.
-   */
-  candidates: OcxRoutingProfileCandidate[];
-  /** Optional public model name replacing the default `policy/<id>` slug. */
-  alias?: string;
-  /** Hard requirements evaluated before scoring. */
-  require?: OcxRoutingProfileRequirements;
-  /** Optimization weights; normalized deterministically. */
-  optimize?: OcxRoutingProfileOptimize;
-  limits?: OcxRoutingProfileLimits;
-  /** How unknown evidence is handled per dimension. */
-  unknownEvidence?: OcxRoutingProfileUnknownEvidence;
-  /** Optional Compatibility Lab policy (CL-06). */
-  compatibility?: OcxRoutingProfileCompatibility;
-}
-
-
 export interface OcxTokenGuardianConfig {
   /** Global kill-switch. Default false — the guardian does nothing unless explicitly enabled. */
   enabled?: boolean;
@@ -1698,7 +1738,7 @@ export interface OcxImagesConfig {
   timeoutMs?: number;
   /** Master switch for the image bridge. Default false — set true to enable paid xAI Grok Imagine generation. */
   bridgeEnabled?: boolean;
-  /** xAI image model id. Default "grok-imagine-image-quality" (see DEFAULT_MODEL in images/plan.ts). */
+  /** xAI image model id. Default "grok-imagine-image-2.0". */
   bridgeModel?: string;
   /** Max image-generation loop iterations before forced-final. Default 3; clamped to [0, 10]. */
   maxRounds?: number;
@@ -1706,7 +1746,10 @@ export interface OcxImagesConfig {
   artifactsKeepCount?: number;
   /** Master switch for the video bridge. Default false — must be explicitly opted in. */
   videoBridgeEnabled?: boolean;
-  /** Model for xAI video generation. Default "grok-imagine-video". */
+  /** Optional API-key provider that serves `video_gen` (its own baseUrl and key). Unset keeps xAI; an unusable value fails closed. */
+  videoProvider?: string;
+  /** Model for xAI video generation. Default "grok-imagine-video-1.5-lite" (see src/images/video-capabilities.ts). */
+  /** Defaults to grok-imagine-video-1.5-lite. */
   videoBridgeModel?: string;
   /** Max video-gen rounds before forced-final. Default 2 (video is slower than image). */
   videoMaxRounds?: number;
@@ -1765,9 +1808,11 @@ export interface OcxAdvisorConfig {
    * or a tool result after the latest user message).
    */
   policy?: "manual" | "preflight" | "adaptive";
+  /** question-only sends only the worker's explicit question and disables automatic consultations; full sends expanded, bounded task history (up to 128,000 characters per message and 512,000 characters total across the transcript). */
+  contextMode?: "context" | "full" | "question-only";
   /** Adaptive task consultation attempts (manual + automatic). Integer 1–3, default 3. */
   maxConsultationsPerTask?: number;
-  /** Advisor fetch timeout (ms). Default 120000. */
+  /** Advisor fetch timeout (ms). Default 600000 (10 minutes). Max 1800000 (30 minutes). */
   timeoutMs?: number;
   /**
    * Operator consent to send task conversation and tool results to the configured Advisor
@@ -1775,62 +1820,10 @@ export interface OcxAdvisorConfig {
    * send task context. `enabled: true` does not grant this, and upgrades do not write it.
    */
   contextSharingConsent?: "v1";
-}
-
-export interface OcxWebSearchSidecarConfig {
-  /** Explicit Anthropic account pool; unset inherits the request's instance. */
-  anthropicInstance?: AnthropicInstanceId;
-  /** Master switch. Default: enabled when a forward (ChatGPT) provider exists and the caller is logged in. */
-  enabled?: boolean;
-  /**
-   * Which backend actually runs the server-side search. "openai" replays the hosted web_search via
-   * the ChatGPT forward provider (gpt-mini sidecar); "anthropic" runs web_search_20250305 on a Claude
-   * model authenticated by the STORED anthropic OAuth credential. "xai" runs Grok hosted web_search
-   * and optional x_search through stored Grok OAuth. "gemini" (google_search grounding via the
-   * Antigravity CCA transport) and "exa" (non-LLM search JSON via an operator key) are explicit-only
-   * and stay inactive until their executors ship. Unset ALWAYS resolves to "openai"; no backend is ever
-   * auto-selected from credential availability (that once sent incompatible models to the
-   * Anthropic API — see resolveSidecarBackend).
-   */
-  backend?: "openai" | "anthropic" | "xai" | "gemini" | "exa";
-  /** Sidecar model that runs the real server-side web_search (must be a native ChatGPT model). */
-  model?: string;
-  /**
-   * Operator-supplied Exa API key for the "exa" backend. Management GET responses never echo it,
-   * and src/lib/redact.ts strips it from any logged structure or error string.
-   */
-  exaApiKey?: string;
-  /**
-   * Opt-in X (Twitter) search for the xai backend: adds the hosted x_search tool next to
-   * web_search. Limits are doc-validated at the management layer AND in the executor:
-   * handles <=20 per list, allow XOR exclude, ISO-8601 dates.
-   */
-  xSearch?: {
-    enabled?: boolean;
-    allowedXHandles?: string[];
-    excludedXHandles?: string[];
-    fromDate?: string;
-    toDate?: string;
-  };
-  /** Reasoning effort for the sidecar — "minimal" (non-thinking) keeps it fast/cheap. */
-  reasoning?: string;
-  /** Max searches executed per main-model turn (loop guard). */
-  maxSearchesPerTurn?: number;
-  /** Sidecar fetch timeout (ms). */
-  timeoutMs?: number;
-  /**
-   * Config-file-only deadline (ms) for continuous routed-model response-body raw-byte inactivity
-   * during a web-search turn. Default 200000. Must be an integer from 1 through 2147483647.
-   */
-  routedModelStallTimeoutMs?: number;
-  /**
-   * Stream the routed model's leading output (text/thinking deltas) live instead of buffering the
-   * whole iteration. Live delivery stops at the first tool-call boundary so web_search interception
-   * stays atomic. Tradeoff: text the model emits BEFORE deciding to search — which buffered mode
-   * silently drops — becomes visible to the client and may partially repeat in the post-search
-   * answer. Default: false (buffered, previous behavior).
-  */
-  streamRoutedModelOutput?: boolean;
+  /** Auto-mount `opencodex-advisor` MCP + hooks/skills for compatible active client routes. Default: false. */
+  autoMountMcp?: boolean;
+  /** Explicit client selection works independently of auto-mount; absent follows active routes only when auto-mount is enabled. */
+  mcpClients?: string[];
 }
 
 /**
@@ -1845,6 +1838,13 @@ export interface OcxCodexPoolConfig {
   startIdleWindows?: boolean;
   /** Enable process-local affinity for caller-owned credentials; defaults off. */
   requestOwnedAffinity?: boolean;
+  /**
+   * Pool-only policy (#7410); defaults off. When true, automatic Pool resolution serves only
+   * registered, eligible non-main accounts: no ordered or preserved native main, no caller-main
+   * fallback, and a manual main pin is not honoured. An exhausted allowed pool refuses. Explicit
+   * account selectors (including `__main__` and Reserve) and Direct mode stay outside the policy.
+   */
+  poolOnly?: boolean;
   /**
    * Plan keys ordinary rotation skips, matched case-insensitively against the plan stored on each
    * account. Absent or empty means no policy.

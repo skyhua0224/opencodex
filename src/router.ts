@@ -1,4 +1,4 @@
-import { CODEX_INTERNAL_OPENAI_MODELS } from "./codex/control-plane-models";
+import { isBareOpenAiFamilyModel } from "./codex/control-plane-models";
 import type { CodexAccountMode, OcxConfig, OcxProviderConfig } from "./types";
 import { createHash } from "node:crypto";
 import { peekAuthStore } from "./oauth/store";
@@ -12,6 +12,10 @@ import {
   type ComboPick,
 } from "./combos";
 import type { NormalizedComboConfig } from "./combos/types";
+import { cachedProviderQuotaIsExhausted } from "./combos/resolve";
+import { getCachedProviderRoutingQuota } from "./providers/quota-routing-cache";
+import { codexQuotaScopeForModel } from "./codex/routing/health-store";
+import { codexPoolHasConfirmedUsageLimit } from "./codex/routing/selection";
 import { hasOwnProvider } from "./config/provider-name";
 import { anthropicInstanceRowShapeMatches } from "./providers/anthropic-instance-id";
 import { isProviderApiKeyPaused } from "./providers/api-key-pause";
@@ -34,7 +38,9 @@ import {
 import { decodeRoutedModelId, decodeRoutedModelIdOrThrow, encodeRoutedModelId } from "./providers/slug-codec";
 import { effectiveProviderAliasDecision, resolveModelAlias } from "./providers/default-aliases";
 import { resolveBlockedModelRedirect } from "./lib/shadow-call";
+import { matchingDeniedModel, ModelDeniedError } from "./lib/denied-models";
 import { workBuddyCatalogIdentity } from "./providers/workbuddy";
+import { agyCatalogSelection } from "./adapters/agy-acp/profiles";
 import { getRoutingCached } from "./codex/model-cache";
 import { codexAccountNamespaceEntries } from "./codex/account-namespaces";
 import {
@@ -47,6 +53,7 @@ import { getRoutingProfile, resolvePolicyProfileId, POLICY_NAMESPACE } from "./r
 import { evaluatePolicyProfile, type PolicyRequestEvidence } from "./routing/evaluator";
 import { assemblePolicyCandidateEvidence } from "./routing/compatibility/assemble";
 import { resolveModelPolicy, type ResolvedModelPolicy } from "./providers/resolved-model-policy";
+import { registerConcreteRouteResolver } from "./codex/catalog/concrete-route";
 
 /** Explicit Pool 2 admission refusal; ingress must not recover it through default routing. */
 export class AnthropicSecondaryInstanceUnavailableError extends Error {
@@ -171,6 +178,7 @@ export function knownModelIdsForProvider(
   const cachedModels = getRoutingCached(provName, () => {
     // This callback runs only for a scoped entry, not for each provider in an alias scan.
     const routed = routedProviderConfig(provName, prov);
+    if (routed.adapter === "agy-acp") return agyCatalogSelection()?.authority;
     let key = routed.apiKey;
     let destination = routed.baseUrl;
     if (routed.authMode === "oauth") {
@@ -291,6 +299,13 @@ const MAX_BLOCKED_MODEL_REDIRECT_EDGES = 5;
 interface BlockedModelRedirectState {
   visited: Set<string>;
   edges: number;
+  /**
+   * The selector the CLIENT sent, carried unchanged through alias, combo, policy and
+   * redirect recursion. A nested call receives a concrete `provider/model` string, so
+   * without this the denylist refusal would name an internal destination the caller never
+   * wrote. Initialized from the model id of the outermost `routeModelInternal` call.
+   */
+  requestedModel?: string;
 }
 
 function crossProviderRedirectTarget(config: OcxConfig, providerName: string, value: string | undefined): string | undefined {
@@ -327,11 +342,7 @@ function crossProviderRedirectTarget(config: OcxConfig, providerName: string, va
   }
 }
 
-/** Exported for the main-account hard-lock fallback: only this family is ever redirected. */
-export function isBareOpenAiFamilyModel(modelId: string): boolean {
-  return !modelId.includes("/")
-    && (/^(?:gpt-|o1-|o3-|o4-)/.test(modelId) || CODEX_INTERNAL_OPENAI_MODELS.has(modelId));
-}
+export { isBareOpenAiFamilyModel } from "./codex/control-plane-models";
 
 function routeResult(
   config: OcxConfig | undefined,
@@ -371,6 +382,20 @@ function routeResult(
   const redirected = bare;
   const effectiveModelId = redirected ?? modelId;
   const effectiveRouteReason = redirected ? "blocked-model-redirect" : routeReason;
+  // Hard denylist, last: it sees the destination this route will ACTUALLY bill, after
+  // alias/combo/policy resolution and after any `blockedModelRedirects` substitution. A
+  // denied model fails closed here rather than being rewritten, so an operator's refusal
+  // cannot be silently turned into a request to a model they did not name.
+  const deniedEntry = config
+    ? matchingDeniedModel(config.deniedModels, { providerName, modelId: effectiveModelId })
+    : undefined;
+  if (deniedEntry !== undefined) {
+    throw new ModelDeniedError(
+      redirectState.requestedModel ?? `${providerName}/${effectiveModelId}`,
+      { providerName, modelId: effectiveModelId },
+      deniedEntry,
+    );
+  }
   const codexAccountMode = providerCodexAccountMode(providerName, provider);
   const routedProvider = routedProviderConfig(providerName, provider);
   const effectiveAlias = config
@@ -433,7 +458,7 @@ function routeModelInternal(
   policyEvidence?: PolicyRequestEvidence,
   allowCompactionNativeFallback = false,
   preview = false,
-  redirectState: BlockedModelRedirectState = { visited: new Set<string>(), edges: 0 },
+  redirectState: BlockedModelRedirectState = { visited: new Set<string>(), edges: 0, requestedModel: modelId },
 ): RouteResult {
   const slash = modelId.indexOf("/");
   // Policy namespace is system-reserved: an explicit `policy/<id>` or a
@@ -521,7 +546,13 @@ function routeModelInternal(
   }
 
   if (!bypassCombos && !preservesPhysicalComboProvider(config)) {
-    const combo = tryPickComboModel(config, modelId, preview);
+    // A denied member is passed over here exactly as the Responses ladder passes it over, so every
+    // wire that resolves a combo through this router picks a permitted sibling first. When every
+    // member is denied the unfiltered pick stands and routes into the denial below.
+    const combo = tryPickComboModel(config, modelId, preview, (target, now) => comboDestinationQuotaExhausted(config, target, now),
+      Array.isArray(config.deniedModels) && config.deniedModels.length > 0
+        ? target => !comboMemberDenied(config, target)
+        : undefined);
     if (combo) {
       const concrete = `${combo.target.provider}/${combo.target.model}`;
       // The selected target is already a concrete provider/model reference. Resolve it without
@@ -600,7 +631,7 @@ function routeModelInternal(
       const decoded = decodeRoutedModelIdOrThrow(requestedModel, known);
       const nativeModel = known.includes(decoded)
         ? decoded
-        : resolveModelAlias(config, prov, known, requestedModel)
+        : resolveModelAlias(config, prov, known, requestedModel, provName)
           // Last resort for direct requests while the live roster is cold: display-name keys are
           // operator-declared native ids, consulted only here so they never claim aliases or shadow
           // known or retained ids. Concrete policy/combo/redirect targets (bypassCombos) keep the
@@ -672,7 +703,7 @@ function routeModelInternal(
   const aliasMatches: Array<{ provider: string; model: string; qualified: string }> = [];
   for (const [provName, prov] of activeProviderEntries(config)) {
     const known = knownModelIdsForProvider(provName, prov, config);
-    const native = resolveModelAlias(config, prov, known, modelId);
+    const native = resolveModelAlias(config, prov, known, modelId, provName);
     if (native) aliasMatches.push({
       provider: provName,
       model: native,
@@ -757,6 +788,52 @@ export function routeCompactionModel(
 /** Resolve a combo-selected provider/model target without consulting public combo aliases again. */
 export function routeConcreteModel(config: OcxConfig, modelId: string): RouteResult {
   return routeModelInternal(config, modelId, true, undefined);
+}
+registerConcreteRouteResolver(routeConcreteModel);
+
+/** True when this combo member's RESOLVED destination is denied by the operator policy. */
+function comboMemberDenied(config: OcxConfig, target: { provider: string; model: string }): boolean {
+  try {
+    routeConcreteModel(config, `${target.provider}/${target.model}`);
+    return false;
+  } catch (error) {
+    // Any other routing failure keeps its existing surface at dispatch.
+    return error instanceof ModelDeniedError;
+  }
+}
+
+/**
+ * OCX-11: where a combo target physically dispatches, after provider aliases and
+ * blockedModelRedirects. A target that does not resolve keeps its configured selector; its
+ * dispatch fails on its own.
+ */
+export function resolvedComboDestination(config: OcxConfig, target: { provider: string; model: string }): { provider: string; model: string } {
+  try {
+    const route = routeConcreteModel(config, `${target.provider}/${target.model}`);
+    return { provider: route.providerName, model: route.modelId };
+  } catch {
+    return { provider: target.provider, model: target.model };
+  }
+}
+
+/**
+ * Quota-only selection reads the quota of the destination a target resolves to, after redirects:
+ * the cached quota of a key provider, or the confirmed usage limits of the canonical Codex pool.
+ */
+export function comboDestinationQuotaExhausted(config: OcxConfig, target: { provider: string; model: string }, now: number): boolean {
+  let route: RouteResult;
+  try {
+    route = routeConcreteModel(config, `${target.provider}/${target.model}`);
+  } catch {
+    return false;
+  }
+  if (cachedProviderQuotaIsExhausted(getCachedProviderRoutingQuota(route.providerName, route.provider, now), now, route.modelId)) {
+    return true;
+  }
+  return route.codexAccountMode === "pool" && !route.codexAccountId
+    && isCanonicalOpenAiForwardProvider(route.provider)
+    && codexQuotaScopeForModel(route.modelId) === "shared"
+    && codexPoolHasConfirmedUsageLimit(config, now);
 }
 
 function routeByKnownModelPattern(config: OcxConfig, modelId: string, redirectState: BlockedModelRedirectState): RouteResult | undefined {

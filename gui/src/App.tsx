@@ -1,24 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { useKeyedClientResource } from "./client-resource";
-import Dashboard from "./pages/Dashboard";
+import { retryableLazy } from "./lib/retryable-lazy";
 import Home from "./pages/Home";
-import SetupHub from "./pages/SetupHub";
-import AdvancedHub from "./pages/AdvancedHub";
-import Providers from "./pages/Providers";
-import Models from "./pages/Models";
-import Advisor from "./pages/Advisor";
-import Subagents from "./pages/Subagents";
-import Logs from "./pages/Logs";
-import Usage from "./pages/Usage";
-import Storage from "./pages/Storage";
-import CodexSet from "./pages/CodexSet";
-import Integrations from "./pages/Integrations";
-import Startup from "./pages/Startup";
-import RemoteWorkspace from "./pages/RemoteWorkspace";
-import RemoteLink from "./pages/RemoteLink";
 import ErrorBoundary from "./components/ErrorBoundary";
 import QuotaSummaryBar from "./components/quota-summary-bar/QuotaSummaryBar";
 import { SidebarGithubRow } from "./components/sidebar-github-row";
+import { useSidebarUpdateBadge } from "./components/use-sidebar-update-badge";
+import { SidebarRailFoot } from "./components/sidebar-rail-foot";
 import { DesktopStarOnboarding } from "./components/desktop-star-onboarding";
 import { TelemetryConsentCard } from "./components/telemetry-consent-card";
 import { IconMenu, IconGlobe, IconPower, IconX, IconRefresh, IconHistory } from "./icons";
@@ -40,7 +28,7 @@ import { requestProxyStop } from "./stop-proxy";
 import { useCodexRestart } from "./use-codex-restart";
 import { confirmAction } from "./action-dialogs";
 import { hostOs, isDesktopShell, isExternalLink, openDesktopCliPage, openDesktopUpdatePage } from "./lib/desktop-shell";
-import { proxyHealthOnline } from "./lib/proxy-health";
+import { machineHealthPath, proxyHealthOnline, readManagementHealth } from "./lib/proxy-health";
 import { zoomManagedOn } from "./lib/desktop-zoom";
 import { useSidebarCollapse } from "./use-sidebar-collapse";
 import { useDesktopZoom } from "./use-desktop-zoom";
@@ -80,6 +68,27 @@ configureApiTargets(INITIAL_TARGETS);
 installApiAuthFetch();
 const THEME_KEY = "ocx-theme";
 
+const Dashboard = retryableLazy(() => import("./pages/Dashboard"));
+const SetupHub = retryableLazy(() => import("./pages/SetupHub"));
+const AdvancedHub = retryableLazy(() => import("./pages/AdvancedHub"));
+const Providers = retryableLazy(() => import("./pages/Providers"));
+const Models = retryableLazy(() => import("./pages/Models"));
+const Advisor = retryableLazy(() => import("./pages/Advisor"));
+const Subagents = retryableLazy(() => import("./pages/Subagents"));
+const Logs = retryableLazy(() => import("./pages/Logs"));
+const Usage = retryableLazy(() => import("./pages/Usage"));
+const Storage = retryableLazy(() => import("./pages/Storage"));
+const CodexSet = retryableLazy(() => import("./pages/CodexSet"));
+const Integrations = retryableLazy(() => import("./pages/Integrations"));
+const Startup = retryableLazy(() => import("./pages/Startup"));
+const RemoteWorkspace = retryableLazy(() => import("./pages/RemoteWorkspace"));
+const RemoteLink = retryableLazy(() => import("./pages/RemoteLink"));
+
+function RouteLoadingFallback(): ReactElement {
+  const t = useT();
+  return <div className="alert" role="status">{t("common.loading")}</div>;
+}
+
 
 export interface RemoteWorkspaceRouteProps {
   available: boolean;
@@ -93,19 +102,11 @@ export function RemoteWorkspaceRoute({ available, apiBase, hubOrigin, onOpenRemo
   if (!available) {
     return <section className="panel"><h2>{t("nav.remoteWorkspace")}</h2><Notice tone="warn">{t("link.workspaceUnavailable")} <button type="button" className="link-btn" onClick={onOpenRemoteLink}>{t("nav.remote")}</button></Notice></section>;
   }
-  return <RemoteWorkspace apiBase={apiBase} hubOrigin={hubOrigin} />;
-}
-
-function readRuntimeVersion(data: unknown): string | null {
-  if (!data || typeof data !== "object" || !("version" in data)) return null;
-  const version = (data as { version?: unknown }).version;
-  return typeof version === "string" && version.length > 0 ? version : null;
-}
-
-/** Seconds the proxy has been up, from the same /healthz body; null when it does not say. */
-function readUptime(data: unknown): number | null {
-  const uptime = data && typeof data === "object" ? (data as { uptime?: unknown }).uptime : undefined;
-  return typeof uptime === "number" && Number.isFinite(uptime) && uptime >= 0 ? uptime : null;
+  return (
+    <Suspense fallback={<RouteLoadingFallback />}>
+      <RemoteWorkspace apiBase={apiBase} hubOrigin={hubOrigin} />
+    </Suspense>
+  );
 }
 
 function readStoredTheme(): Theme {
@@ -260,9 +261,15 @@ export default function App() {
 
   // Narrow screens: the sidebar becomes an off-canvas drawer behind a hamburger toggle.
   const [navOpen, setNavOpen] = useState(false);
-  // Codex-style rail collapse on wide screens, persisted; Cmd/Ctrl+B toggles too.
+  const [narrowViewport, setNarrowViewport] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 760px)").matches
+      : false,
+  );
+  // Icon-rail collapse on wide screens, persisted; Cmd/Ctrl+B toggles too.
   const desktopShell = isDesktopShell();
   const { collapsed: navCollapsed, toggle: toggleNavCollapse } = useSidebarCollapse({ shortcut: desktopShell });
+  const railMode = navCollapsed && !narrowViewport;
   const desktopMac = desktopShell && hostOs() === "macos";
   const zoomManaged = desktopShell && zoomManagedOn(hostOs());
   const desktopZoom = useDesktopZoom({ managed: zoomManaged });
@@ -329,21 +336,23 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [actionFeedback, feedbackRevision]);
 
+  // A connected Child's machine plane is its machine listener even before discovery settles
+  // (or when it fails), so the served role counts as well as the discovered targets.
+  const healthPath = machineHealthPath(targets.connected || isConnectedRuntime());
   const healthPoll = useKeyedClientResource(
-    `app-healthz:${machineBase}`,
-    [machineBase, targetsSettled],
-    async (signal) => {
-      const res = await fetch(`${machineBase}/healthz`, { signal });
-      if (!res.ok) return null;
-      const body: unknown = await res.json();
-      return { version: readRuntimeVersion(body), uptime: readUptime(body) };
-    },
+    `app-health:${machineBase}${healthPath}`,
+    [machineBase, healthPath, targetsSettled],
+    signal => readManagementHealth(machineBase, healthPath, signal),
     { pollMs: 30_000, enabled: targetsSettled },
   );
 
   const themeSwitch = <ThemeSwitch theme={theme} onChange={setTheme} />;
+  const updateBadge = useSidebarUpdateBadge(sharedBase);
+  const updateBadgeLabel = updateBadge.updateAvailable && updateBadge.latestVersion
+    ? t("sidebar.updateAvailable", { version: updateBadge.latestVersion })
+    : undefined;
   const displayedVersion: string = healthPoll.data?.version ?? __APP_VERSION__;
-  // The sidebar status follows the health check: a failed or refused /healthz is "Offline",
+  // The sidebar status follows the health check: a failed or missing health route is "Offline",
   // never a default "Online". Before the first answer it stays Online, as the page itself
   // loaded from this proxy.
   const proxyOnline = proxyHealthOnline(healthPoll.data, healthPoll.error);
@@ -378,8 +387,13 @@ export default function App() {
 
   // Growing the window past the breakpoint dismisses the drawer state.
   useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia("(min-width: 761px)");
-    const onChange = () => { if (mq.matches) setNavOpen(false); };
+    const onChange = () => {
+      setNarrowViewport(!mq.matches);
+      if (mq.matches) setNavOpen(false);
+    };
+    onChange();
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, []);
@@ -481,6 +495,89 @@ export default function App() {
     </ErrorBoundary>
   );
 
+  const proxyStatusText = t(proxyOnline ? "dash.online" : "dash.offline");
+  const railProxyStatusText = stopping
+    ? t("dash.stopping")
+    : codexRestarting
+      ? t("dash.codexRestarting")
+      : proxyStatusText;
+  const railProxyTitle = !stopping && !codexRestarting && uptimeLabel
+    ? `${railProxyStatusText} · ${uptimeLabel}`
+    : railProxyStatusText;
+  const proxyControls = (
+    <ProxyControls
+      label={t("dash.actions")}
+      statusLabel={proxyStatusText}
+      online={proxyOnline}
+      detail={uptimeLabel}
+      stopLabel={t(targets.connected ? "connection.disconnect" : "dash.stop")}
+      stoppingLabel={t("dash.stopping")}
+      restartLabel={t("dash.codexRestart")}
+      restartingLabel={t("dash.codexRestarting")}
+      leverHint={t("shellV2.leverHint", { restart: t("dash.codexRestart"), stop: t(targets.connected ? "connection.disconnect" : "dash.stop") })}
+      leverText={{
+        hover: t("shellV2.leverHover"),
+        cancel: t("shellV2.leverCancel"),
+        restart: t("shellV2.leverRelease", { action: t("shellV2.leverReload") }),
+        stop: t("shellV2.leverRelease", { action: targets.connected ? t("connection.disconnect") : t("shellV2.leverStop") }),
+      }}
+      stopping={stopping}
+      restarting={codexRestarting}
+      onStop={handleStop}
+      onRestart={() => { void handleCodexRestart(); }}
+      session={(targets.connected || deviceForgetAvailable) && sharedSessionReady ? {
+        label: endSessionLabel,
+        busyLabel: t("connection.sessionLoggingOut"),
+        busy: sessionLoggingOut,
+        onClick: () => { void handleSessionLogout(); },
+      } : undefined}
+    />
+  );
+
+  const footerControls = (
+    <>
+      {/* Display preferences share one row: the language picker, then the theme orb. */}
+      <div className="sidebar-pref-row">
+        <div className="lang-toggle">
+          <IconGlobe aria-hidden />
+          <Select
+            value={locale}
+            options={LOCALES.map(l => ({ value: l.code, label: localeDisplayName(l.code) }))}
+            onChange={v => setLocale(v as Locale)}
+            label={t("lang.label")}
+            placement="right"
+            portal={false}
+            style={{ flex: 1, minWidth: 0, width: "100%" }}
+          />
+        </div>
+        <button type="button" className="sidebar-orb" onClick={() => switchDashboardEdition("classic")}
+          aria-label={t("shellV2.uiClassic")} title={t("shellV2.uiClassicHint")}>
+          <IconHistory />
+        </button>
+        {themeSwitch}
+      </div>
+      <SidebarGithubRow
+        apiBase={sharedBase}
+        onOpenUpdate={() => {
+          setNavOpen(false);
+          if (openDesktopUpdatePage()) return;
+          navigateToPage("dashboard", "update");
+        }}
+        onOpenTerminalCommand={() => {
+          setNavOpen(false);
+          openDesktopCliPage();
+        }}
+        version={<span className="sidebar-version" title={displayedVersion}>v{displayedVersion}</span>}
+      />
+      {zoomManaged && (
+        <div className="sidebar-meta-row">
+          <DesktopZoomControl percent={desktopZoom.percent} canZoomIn={desktopZoom.canZoomIn}
+            canZoomOut={desktopZoom.canZoomOut} onStep={desktopZoom.step} />
+        </div>
+      )}
+    </>
+  );
+
   return (
     <div ref={appRef} className={`app${desktopShell ? " app--desktop" : ""}${desktopMac ? " app--macos" : ""}${navCollapsed ? " app--nav-collapsed" : ""}`}>
       <DesktopStarOnboarding
@@ -528,7 +625,7 @@ export default function App() {
       {navOpen && <div className="drawer-scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />}
       {/* Fixed to the window's top-left; kept outside .sidebar so the sidebar's
          backdrop-filter containing block can't clip it to 0 width when collapsed. */}
-      <SidebarTopStrip collapsed={navCollapsed} onToggle={toggleNavCollapse} brand={stripBrand} />
+      <SidebarTopStrip collapsed={navCollapsed} onToggle={toggleNavCollapse} brand={stripBrand} showToggleWhenCollapsed={desktopMac} />
       <aside id="app-sidebar" className={`sidebar${navOpen ? " open" : ""}`} ref={sidebarRef} tabIndex={-1}>
         <div className="drawer-head">
           {brand}
@@ -561,77 +658,32 @@ export default function App() {
             onNavigate={sidebarNavigate}
             onReveal={revealSidebar}
             desktopShell={desktopShell}
+            collapsed={railMode}
             t={t}
           />
         </nav>
-        <div className="sidebar-foot">
-          <ProxyControls
-            label={t("dash.actions")}
-            statusLabel={t(proxyOnline ? "dash.online" : "dash.offline")}
-            online={proxyOnline}
-            detail={uptimeLabel}
-            stopLabel={t(targets.connected ? "connection.disconnect" : "dash.stop")}
-            stoppingLabel={t("dash.stopping")}
-            restartLabel={t("dash.codexRestart")}
-            restartingLabel={t("dash.codexRestarting")}
-            leverHint={t("shellV2.leverHint", { restart: t("dash.codexRestart"), stop: t(targets.connected ? "connection.disconnect" : "dash.stop") })}
-            leverText={{
-              hover: t("shellV2.leverHover"),
-              cancel: t("shellV2.leverCancel"),
-              restart: t("shellV2.leverRelease", { action: t("shellV2.leverReload") }),
-              stop: t("shellV2.leverRelease", { action: targets.connected ? t("connection.disconnect") : t("shellV2.leverStop") }),
-            }}
+        {railMode ? (
+          <SidebarRailFoot
+            proxyControls={proxyControls}
+            footerControls={footerControls}
+            proxyOnline={proxyOnline}
             stopping={stopping}
             restarting={codexRestarting}
-            onStop={handleStop}
-            onRestart={() => { void handleCodexRestart(); }}
-            session={(targets.connected || deviceForgetAvailable) && sharedSessionReady ? {
-              label: endSessionLabel,
-              busyLabel: t("connection.sessionLoggingOut"),
-              busy: sessionLoggingOut,
-              onClick: () => { void handleSessionLogout(); },
-            } : undefined}
+            proxyLabel={`${t("dash.actions")} (${railProxyStatusText})`}
+            proxyTitle={railProxyTitle}
+            moreLabel={t("shellV2.sidebarMore")}
+            updateAvailable={updateBadge.updateAvailable}
+            updateLabel={updateBadgeLabel}
+            showExpandButton={!desktopMac}
+            expandLabel={t("nav.expandSidebar")}
+            onExpand={toggleNavCollapse}
           />
-          {/* Display preferences share one row: the language picker, then the theme orb. */}
-          <div className="sidebar-pref-row">
-            <div className="lang-toggle">
-              <IconGlobe aria-hidden />
-              <Select
-                value={locale}
-                options={LOCALES.map(l => ({ value: l.code, label: localeDisplayName(l.code) }))}
-                onChange={v => setLocale(v as Locale)}
-                label={t("lang.label")}
-                placement="right"
-                portal={false}
-                style={{ flex: 1, minWidth: 0, width: "100%" }}
-              />
-            </div>
-            <button type="button" className="sidebar-orb" onClick={() => switchDashboardEdition("classic")}
-              aria-label={t("shellV2.uiClassic")} title={t("shellV2.uiClassicHint")}>
-              <IconHistory />
-            </button>
-            {themeSwitch}
+        ) : (
+          <div className="sidebar-foot">
+            {proxyControls}
+            {footerControls}
           </div>
-          <SidebarGithubRow
-            apiBase={sharedBase}
-            onOpenUpdate={() => {
-              setNavOpen(false);
-              if (openDesktopUpdatePage()) return;
-              navigateToPage("dashboard", "update");
-            }}
-            onOpenTerminalCommand={() => {
-              setNavOpen(false);
-              openDesktopCliPage();
-            }}
-            version={<span className="sidebar-version" title={displayedVersion}>v{displayedVersion}</span>}
-          />
-          {zoomManaged && (
-            <div className="sidebar-meta-row">
-              <DesktopZoomControl percent={desktopZoom.percent} canZoomIn={desktopZoom.canZoomIn}
-                canZoomOut={desktopZoom.canZoomOut} onStep={desktopZoom.step} />
-            </div>
-          )}
-        </div>
+        )}
       </aside>
 
       <main className="main" inert={navOpen}>
@@ -700,24 +752,28 @@ export default function App() {
                     setSharedSessionEpoch(epoch => epoch + 1);
                   }} />
                 )}
-                {page === "home" && <Home apiBase={sharedBase} navigate={navigateToPage}
-                  onReloadCodex={() => { void handleCodexRestart(); }} reloadingCodex={codexRestarting} />}
-                {page === "setup" && <SetupHub apiBase={sharedBase} navigate={navigateToPage} />}
-                {page === "advanced" && <AdvancedHub navigate={navigateToPage} />}
-                {page === "dashboard" && <Dashboard apiBase={sharedBase} targetKey={sharedTarget.key} readOnly={targets.link !== undefined} connected={targets.connected}
-                  authenticationPending={targets.connected && !sharedSessionReady} refreshEpoch={sharedSessionEpoch} />}
-                {page === "startup" && <Startup apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />}
-                {page === "providers" && <Providers apiBase={sharedBase} targetKey={sharedTarget.key} targetLabel={sharedTarget.label} />}
-                {page === "models" && <Models key={sharedBase} apiBase={sharedBase} restartEpoch={codexRestartEpoch} connected={targets.connected} catalogSyncedAt={targets.catalogSyncedAt} reportRestart={report} />}
-                {page === "subagents" && <Subagents key={sharedBase} apiBase={sharedBase} />}
-                {page === "advisor" && <Advisor key={sharedBase} apiBase={sharedBase} />}
-                {page === "logs" && <Logs apiBase={sharedBase} />}
-                {page === "usage" && <Usage apiBase={sharedBase} connected={targets.connected || isConnectedRuntime()} apiKeyId={targets.apiKeyId} topology={targetError || (isConnectedRuntime() && !targets.connected) ? "unknown" : targets.usageTopology} />}
-                {page === "storage" && <Storage apiBase={sharedBase} />}
-                {page === "remote" && !remotePairingFormOpen && <RemoteLink key={`${sharedBase}:${sharedSessionEpoch}`} apiBase={sharedBase} sessionReady={sharedSessionReady} pairingRecoveryAvailable={hubPairingAvailable} onRequestPairing={() => setHubPairingOpen(true)} workspaceAvailable={remoteWorkspaceAvailable} onOpenWorkspace={() => navigateToPage("remote-workspace")} />}
-                {page === "remote-workspace" && <RemoteWorkspaceRoute available={remoteWorkspaceAvailable} apiBase={sharedBase} hubOrigin={targets.shared.serverOrigin} onOpenRemoteLink={() => navigateToPage("remote")} />}
-                {page === "codex-set" && <CodexSet apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} targetKey={sharedTarget.key} />}
-                {shellPage === "integrations" && <Integrations apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />}
+                <Suspense fallback={<RouteLoadingFallback />}>
+                  {page === "home" && <Home apiBase={sharedBase} navigate={navigateToPage}
+                    onReloadCodex={() => { void handleCodexRestart(); }} reloadingCodex={codexRestarting} />}
+                  {page === "setup" && <SetupHub apiBase={sharedBase} navigate={navigateToPage} />}
+                  {page === "advanced" && <AdvancedHub navigate={navigateToPage} />}
+                  {page === "dashboard" && <Dashboard apiBase={sharedBase} targetKey={sharedTarget.key} readOnly={targets.link !== undefined} connected={targets.connected}
+                    authenticationPending={targets.connected && !sharedSessionReady} refreshEpoch={sharedSessionEpoch} />}
+                  {page === "startup" && <Startup apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />}
+                  {page === "providers" && <Providers apiBase={sharedBase} targetKey={sharedTarget.key} targetLabel={sharedTarget.label} />}
+                  {page === "models" && <Models key={sharedBase} apiBase={sharedBase} restartEpoch={codexRestartEpoch} connected={targets.connected} catalogSyncedAt={targets.catalogSyncedAt} reportRestart={report} />}
+                  {page === "subagents" && <Subagents key={sharedBase} apiBase={sharedBase} />}
+                  {page === "advisor" && <Advisor key={sharedBase} apiBase={sharedBase} />}
+                  {page === "logs" && <Logs apiBase={sharedBase} />}
+                  {page === "usage" && <Usage apiBase={sharedBase} connected={targets.connected || isConnectedRuntime()} apiKeyId={targets.apiKeyId} topology={targetError || (isConnectedRuntime() && !targets.connected) ? "unknown" : targets.usageTopology} />}
+                  {page === "storage" && <Storage apiBase={sharedBase} />}
+                  {page === "remote" && !remotePairingFormOpen && <RemoteLink key={`${sharedBase}:${sharedSessionEpoch}`} apiBase={sharedBase} diagnosticsApiBase={targets.link ? machineBase : sharedBase} sessionReady={sharedSessionReady}
+                    statusApiBase={targets.link ? machineBase : sharedBase} statusSessionReady={targets.link ? hasApiSession("machine") : sharedSessionReady} childLink={targets.link}
+                    pairingRecoveryAvailable={hubPairingAvailable} onRequestPairing={() => setHubPairingOpen(true)} workspaceAvailable={remoteWorkspaceAvailable} onOpenWorkspace={() => navigateToPage("remote-workspace")} />}
+                  {page === "remote-workspace" && <RemoteWorkspaceRoute available={remoteWorkspaceAvailable} apiBase={sharedBase} hubOrigin={targets.shared.serverOrigin} onOpenRemoteLink={() => navigateToPage("remote")} />}
+                  {page === "codex-set" && <CodexSet apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} targetKey={sharedTarget.key} />}
+                  {shellPage === "integrations" && <Integrations apiBase={sharedBase} machineApiBase={machineBase} connected={targets.connected} />}
+                </Suspense>
               </>
             )}
           </ErrorBoundary>

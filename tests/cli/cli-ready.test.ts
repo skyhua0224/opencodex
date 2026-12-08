@@ -19,6 +19,8 @@ import {
   type ReadyLive,
   type ReadyProbe,
 } from "../../src/cli/ready";
+import { getConfigDir } from "../../src/config";
+import { windowsStopCanonicalPaths } from "../../src/service/windows-checked-stop-live";
 import { repoPath } from "../helpers/repo-root";
 
 // ── parseReadyArgs ────────────────────────────────────────────────────────────
@@ -155,14 +157,15 @@ describe("runReady single probe (no --wait)", () => {
     expect(out.join("")).toContain("not ready yet (pending)");
   });
 
-  test("failed probe exits 1 with the failed line", async () => {
+  test("failed probe exits 1 and explains how to recheck after fixing startup sync", async () => {
     const { io, out } = captureIo();
     const code = await runReady(
       { json: false, wait: false, timeoutSeconds: DEFAULT_READY_WAIT_TIMEOUT_SECONDS },
       { ...io, findLive: async () => LIVE, probe: async () => FAILED_PROBE },
     );
     expect(code).toBe(1);
-    expect(out.join("")).toContain("sync failed");
+    expect(out.join("")).toContain("startup sync failed");
+    expect(out.join("")).toContain("restart the proxy");
   });
 
   test("no live proxy exits 1 with unreachable (--json sanitized)", async () => {
@@ -872,29 +875,26 @@ describe("handleStart OCX_SERVICE exit guard (source-level)", () => {
     expect(nonService, "non-service refusal keeps the exit 1 conflict error").not.toBeNull();
   });
 
-  test("service.ts teardown kills surviving wrapper processes on stop", () => {
+  test("service.ts teardown ends surviving wrapper processes on stop through the checked stop", () => {
     const serviceSource = readFileSync(repoPath("src/service/orchestration.ts"), "utf8");
-    expect(serviceSource).toMatch(/killWindowsServiceWrapperProcesses/);
     // The boolean `stopServiceIfInstalled` is gone — it collapsed a live manager into the
     // same false as "not installed" (#3008). The stop itself is the detailed function.
-    const callSite = serviceSource.match(/stopServiceIfInstalledDetailed[\s\S]{0,1600}?killWindowsServiceWrapperProcesses\(\)/);
-    expect(callSite, "wrapper kill must run during stopServiceIfInstalledDetailed").not.toBeNull();
+    // #7771: on Windows it is Part A of the checked stop, which ends the bound wrappers and
+    // waits for them instead of the best-effort path-token sweep.
+    const callSite = serviceSource.match(/stopServiceIfInstalledReport[\s\S]{0,2400}?runWindowsServiceStopPartA\(request\)/);
+    expect(callSite, "Part A must run during the service stop on Windows").not.toBeNull();
+    expect(serviceSource).not.toMatch(/killWindowsServiceWrapperProcesses/);
   });
 
   test("wrapper kill matches the canonical paths of THIS installation, not bare filenames", () => {
-    // Review follow-up: matching by bare filename would force-terminate a
-    // wrapper from another OpenCodex home (or any process whose command line
-    // merely contains the name). The kill must target the exact canonical
-    // paths windowsServiceScriptPath()/windowsLauncherVbsPath() produce.
-    const serviceSource = readFileSync(repoPath("src/service/windows-ops.ts"), "utf8");
-    expect(serviceSource).toMatch(/windowsServiceScriptPath\(\)/);
-    expect(serviceSource).toMatch(/windowsLauncherVbsPath\(\)/);
-    const killBody = serviceSource.match(/function killWindowsServiceWrapperProcesses\(\)[\s\S]*?\n}/);
-    expect(killBody, "killWindowsServiceWrapperProcesses body must exist").not.toBeNull();
-    expect(killBody![0]).toContain("windowsServiceScriptPath()");
-    expect(killBody![0]).toContain("windowsLauncherVbsPath()");
-    // Bare wrapper filenames must NOT be the match target.
-    expect(killBody![0]).not.toMatch(/\$pats = @\('opencodex-service\.cmd'\)/);
+    // A stop must never bind by basename or reach a different OpenCodex home.
+    // Keep both launcher generations so existing tasks remain identifiable after an upgrade.
+    const home = getConfigDir();
+    expect(windowsStopCanonicalPaths().sort()).toEqual([
+      join(home, "opencodex-service-launcher.vbs"),
+      join(home, "opencodex-service-launcher.js"),
+      join(home, "opencodex-service.cmd"),
+    ].sort());
   });
 
   test("wrapper kill requires the canonical path as a complete command-line token", () => {

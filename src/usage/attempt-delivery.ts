@@ -10,6 +10,7 @@
  * reads only a frame's type name and an item's type name, both of which are protocol constants.
  */
 import type { AttemptDeliverySummary } from "./telemetry-contract";
+import { CLIENT_EXECUTED_CALL_TYPE_SET } from "../responses/client-tool-items";
 
 export interface AttemptDeliveryTarget {
   deliverySummary?: AttemptDeliverySummary;
@@ -58,8 +59,7 @@ const TERMINAL_EVENTS: ReadonlySet<string> = new Set([
 ]);
 
 const SIDE_EFFECT_ITEM_TYPES: ReadonlySet<string> = new Set([
-  "function_call",
-  "custom_tool_call",
+  ...CLIENT_EXECUTED_CALL_TYPE_SET,
   "web_search_call",
 ]);
 
@@ -116,6 +116,12 @@ function observeBufferedBody(body: Record<string, unknown>): { semanticBytes: nu
       if (part === null || typeof part !== "object") continue;
       const text = (part as Record<string, unknown>).text;
       if (typeof text === "string") semanticBytes += Buffer.byteLength(text, "utf8");
+    }
+    const summary = Array.isArray(item.summary) ? item.summary : [];
+    for (const part of summary) {
+      if (part === null || typeof part !== "object") continue;
+      const { type, text } = part as Record<string, unknown>;
+      if (type === "summary_text" && typeof text === "string") semanticBytes += Buffer.byteLength(text, "utf8");
     }
   }
   return { semanticBytes, sideEffects };

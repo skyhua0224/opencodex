@@ -45,6 +45,57 @@ function candidate(modelDisplayNames: unknown) {
   };
 }
 
+test("invalid provider cache affinity degrades on load but is rejected on write", () => {
+  const raw = { ...candidate(undefined), providers: { xai: { ...candidate(undefined).providers.xai, apiKey: "fixture-key", apiKeyPool: [{ id: "one", key: "fixture-key" }, { id: "two", key: "other-key" }], cacheAffinity: "bogus" } } };
+  expect(validateConfigCandidate(raw).ok).toBe(false);
+  writeFileSync(getConfigPath(), JSON.stringify(raw));
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const loaded = loadConfig();
+    expect(loaded.providers.xai.apiKey).toBe("fixture-key");
+    expect(loaded.providers.xai.apiKeyPool?.map(entry => entry.key)).toEqual(["fixture-key", "other-key"]);
+    expect(loaded.providers.xai.cacheAffinity).toBeUndefined();
+    expect(warning.mock.calls.flat().join(" ")).toContain('providers."xai".cacheAffinity');
+  } finally { warning.mockRestore(); }
+});
+
+test("config set rejects invalid cache affinity without changing the provider", () => {
+  const raw = { ...candidate(undefined), providers: { xai: { ...candidate(undefined).providers.xai, apiKey: "fixture-key" } } };
+  writeFileSync(getConfigPath(), JSON.stringify(raw));
+  const before = readFileSync(getConfigPath(), "utf8");
+  const result = Bun.spawnSync([process.execPath, "run", "src/cli/index.ts", "config", "set", "providers.xai.cacheAffinity", "bogus"], { cwd: process.cwd(), env: process.env, stdout: "pipe", stderr: "pipe" });
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stderr.toString()).toContain("cacheAffinity");
+  expect(readFileSync(getConfigPath(), "utf8")).toBe(before);
+});
+
+test("a bad Daybreak pin warns on load and leaves other providers and the saved file intact", () => {
+  const existing = candidate(undefined);
+  const badPin = "unpublishable-fixture-value";
+  const raw = { ...existing, providers: {
+    ...existing.providers,
+    openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", codexAccountMode: "pool", codexDaybreakModel: badPin },
+    xai: { ...existing.providers.xai, codexDaybreakModel: "gpt-6-sol", apiKey: "private-fixture-key" },
+  } };
+  expect(validateConfigCandidate(raw).ok).toBe(false);
+  const saved = JSON.stringify(raw);
+  writeFileSync(getConfigPath(), saved);
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const config = loadConfig();
+    expect(config.defaultProvider).toBe("xai");
+    expect(config.providers.xai?.apiKey).toBe("private-fixture-key");
+    expect(config.providers.openai?.codexDaybreakModel).toBeUndefined();
+    expect(config.providers.xai?.codexDaybreakModel).toBeUndefined();
+    const diag = readConfigDiagnostics();
+    expect(diag.source).toBe("file");
+    expect(diag.warnings?.join(" ")).toContain("Daybreak will use Automatic");
+    expect(diag.warnings?.join(" ")).toContain("outside the canonical Codex login provider");
+    expect(warning.mock.calls.flat().join(" ")).not.toContain(badPin);
+    expect(readFileSync(getConfigPath(), "utf8")).toBe(saved);
+  } finally { warning.mockRestore(); }
+});
+
 function writeCandidate(modelDisplayNames: unknown, provider = "xai"): void {
   const config = candidate(modelDisplayNames);
   config.defaultProvider = provider;

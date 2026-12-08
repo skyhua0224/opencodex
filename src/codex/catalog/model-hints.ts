@@ -1,3 +1,4 @@
+import { projectThoughtLevels } from "../../adapters/agy-acp/options";
 import { canInferVendorContext, vendorContextInference } from "./vendor-context";
 import { effectiveProviderAlias, effectiveProviderAliasDecision } from "../../providers/default-aliases";
 import { initialModelSelectionPending } from "../../providers/initial-model-selection";
@@ -94,7 +95,7 @@ import type { CatalogModel } from "./parsing";
 import { disabledNativeSlugs, hasComboTargets, hasNativeOpenAiCapabilityMetadata, NATIVE_GPT56_MAX_INPUT_TOKENS, nativeContextLimits, nativeOpenAiCapabilityDisplayName, nativeDefaultReasoningEffort, nativeInputModalities, nativeOpenAiAutoCompactTokenLimit, nativeOpenAiContextWindow, nativeOpenAiMaxInputTokens, nativeOpenAiMaxOutputTokens, nativeOpenAiSlugs, nativeParallelToolCalls, nativeReasoningEfforts } from "./metadata";
 import { deriveComboCatalogModel, normalizedOpenAiApiSignature, openAiApiCollisionWarnings, replaceLastComboCatalogOmissions, warnUncataloguedComboOnce } from "./aggregation";
 import type { ComboCatalogOmission } from "./aggregation";
-import { clampObservedModelLimits, resolveModelPolicy } from "../../providers/resolved-model-policy";
+import { clampObservedModelLimits, prepareModelPolicy, resolveModelPolicy } from "../../providers/resolved-model-policy";
 import { mapFill } from "../../providers/resolved-model-policy-merge";
 import type { CatalogGatherProviderAuthEvidence } from "./filesystem-evidence";
 import type {
@@ -185,14 +186,32 @@ export function configuredInputModalities(prov: OcxProviderConfig, id: string): 
   return Array.isArray(modalities) && modalities.length > 0 ? [...modalities] : undefined;
 }
 
+
 /** Exact display-only override for one provider-native model id. */
 export function configuredModelDisplayName(
   prov: OcxProviderConfig,
   id: string,
 ): string | undefined {
   if (!prov.modelDisplayNames || !Object.hasOwn(prov.modelDisplayNames, id)) return undefined;
-  const value = prov.modelDisplayNames[id];
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+  const raw = prov.modelDisplayNames[id];
+  const value = typeof raw === "string" ? raw.trim() : "";
+  return value && value.length <= 128 && !MODEL_DISCOVERY_METADATA_CONTROL_CHARS.test(value) ? value : undefined;
+}
+
+/** Operator display label for a routed model: customModels[].displayName, then modelDisplayNames. */
+export function configuredRoutedModelLabel(
+  config: Pick<OcxConfig, "providers" | "customModels">,
+  providerName: string,
+  modelId: string,
+  valid: (label: string) => boolean = Boolean,
+): string | undefined {
+  if (providerName === "native") return undefined;
+  const custom = config.customModels?.find(r => r.provider === providerName && r.modelId === modelId)?.displayName;
+  const provider = Object.hasOwn(config.providers, providerName) ? config.providers[providerName] : undefined;
+  for (const raw of [custom, provider && configuredModelDisplayName(provider, modelId)]) {
+    const label = typeof raw === "string" ? raw.trim() : "";
+    if (label && label.length <= 128 && !MODEL_DISCOVERY_METADATA_CONTROL_CHARS.test(label) && valid(label)) return label;
+  }
 }
 
 export function configuredMaxInputTokens(prov: OcxProviderConfig, id: string): number | undefined {
@@ -270,6 +289,17 @@ export function withVisionSidecarInput(
     : copyReasoningHintSource(model, { ...model, inputModalities: [...modalities, "image"] });
 }
 
+const capturedModelPolicies = new WeakMap<OcxProviderConfig, ReturnType<typeof prepareModelPolicy>>();
+
+export function captureCatalogModelPolicy(name: string, provider: OcxProviderConfig): void {
+  capturedModelPolicies.set(provider, prepareModelPolicy({
+    providerName: name,
+    provider,
+    transportMatchedRegistry: false,
+    ...(provider.authMode ? { effectiveAuth: { authMode: provider.authMode } } : {}),
+  }));
+}
+
 const reasoningHintSources = new WeakMap<CatalogModel, Partial<CatalogModel>>();
 
 /** Forward discovery provenance only across transparent clones, never custom reasoning overrides. */
@@ -290,14 +320,17 @@ export function applyProviderConfigHints(
   metadataConfigDir?: string,
   includeVisionSidecar = true,
 ): CatalogModel {
-  const staticPolicy = resolveModelPolicy({
-    providerName: name,
+  const modelInput = {
     modelId: model.id,
+    modelCapabilities: prov.modelCapabilities?.[model.id],
+    ...(effectiveAlias !== undefined ? { effectiveAlias } : {}),
+  };
+  const staticPolicy = capturedModelPolicies.get(prov)?.(modelInput) ?? resolveModelPolicy({
+    ...modelInput,
+    providerName: name,
     provider: prov,
     transportMatchedRegistry: false,
-    modelCapabilities: prov.modelCapabilities?.[model.id],
     ...(prov.authMode ? { effectiveAuth: { authMode: prov.authMode } } : {}),
-    ...(effectiveAlias !== undefined ? { effectiveAlias } : {}),
   });
   const displayName = configuredModelDisplayName(prov, model.id);
   // The alias decision is resolved once at flight admission (captureProviderGather) and threaded
@@ -395,6 +428,9 @@ export function applyProviderConfigHints(
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...reasoningCapabilities,
     ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    ...(model.agyThoughtLevels ? projectThoughtLevels(model.agyThoughtLevels,
+      reasoningCapabilities.supportsReasoningEffort === false ? [] : modelRecordValue(prov.modelReasoningEfforts, model.id),
+      modelRecordValue(prov.modelDefaultReasoningEfforts, model.id)) : {}),
     ...(typeof supportsReasoningSummaries === "boolean" ? { supportsReasoningSummaries } : {}),
     ...(typeof supportsVerbosity === "boolean" ? { supportsVerbosity } : {}),
     ...(typeof supportsServiceTier === "boolean" ? { supportsServiceTier } : {}),
@@ -560,7 +596,6 @@ function plainRecord(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown>
     : undefined;
 }
-
 const MODEL_DISCOVERY_METADATA_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
 export function positiveSafeInteger(...values: unknown[]): number | undefined {
@@ -701,8 +736,10 @@ export function modelInputModalities(
   // Append this fallback after all recognized signals so existing providers keep their
   // resolution, and retain Codex's closed enum rather than advertising output modalities.
   const nestedInput = normalizedStringList(plainRecord(item.modalities)?.input, 8, 24)
-    ?.filter(value => value === "text" || value === "image" || value === "audio");
-  return nestedInput && nestedInput.length > 0 ? nestedInput : undefined;
+    ?.map(value => value === "image/jpeg" || value === "image/png" || value === "image/gif" || value === "image/webp"
+      ? "image" : value)
+    .filter(value => value === "text" || value === "image" || value === "audio");
+  return nestedInput && nestedInput.length > 0 ? [...new Set(nestedInput)] : undefined;
 }
 
 /**
@@ -768,6 +805,8 @@ export function catalogHintsFromModelsApiItem(providerName: string, item: Provid
   }
   const limits = plainRecord(metadata?.limits);
   const capabilityLimits = plainRecord(plainRecord(item.capabilities)?.limits);
+  // Go publishes its live limits under a singular limit object.
+  const goLimits = providerName === "opencode-go" ? plainRecord(item.limit) : undefined;
   const contextWindow =
     positiveSafeInteger(
       limits?.max_context_length,
@@ -806,6 +845,7 @@ export function catalogHintsFromModelsApiItem(providerName: string, item: Provid
       // OpenGateway publishes a top-level context_window. Keep this last so catalogs
       // already resolving through any recognized field retain their existing window.
       item.context_window,
+      goLimits?.context,
     );
   const maxInputTokens = positiveSafeInteger(limits?.max_input_tokens, item.max_input_tokens);
   const maxOutputTokens = positiveSafeInteger(
@@ -813,6 +853,7 @@ export function catalogHintsFromModelsApiItem(providerName: string, item: Provid
     limits?.max_output_tokens,
     metadata?.max_output_tokens,
     item.max_output_tokens,
+    goLimits?.output,
   );
   // Some OpenAI-compatible catalogs expose the selectable ladder under
   // `reasoning_parameters.efforts` instead of the older `reasoning_efforts` key.

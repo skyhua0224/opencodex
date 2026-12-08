@@ -1,9 +1,10 @@
 import { carryReplayRefusal, isNonReplayableResponse, markResponseNonReplayable } from "./upstream-retry";
+import { appendClientRetryIn } from "./client-retry-after";
 import {
   ANTHROPIC_ERROR_CODES, ANTHROPIC_ERROR_TYPES, CLAUDE_CONTEXT_OVERFLOW_MESSAGE,
-  CLIENT_ERROR_CONTRACTS, clientErrorCodeMessage, actionableRefusalMessage, isProxyError, attachComboFailureEvidence, carryProxyError, proxyErrorPresentation, comboFailureEvidence, markProxyError, type ProxyErrorPresentation, type ClientErrorContract,
+  CLIENT_ERROR_CONTRACTS, clientErrorCodeMessage, actionableRefusalMessage, isProxyError, attachComboFailureEvidence, carryProxyError, proxyErrorPresentation, comboFailureEvidence, markProxyError, fixedProxyErrorMessage, type ProxyErrorPresentation, type ClientErrorContract,
 } from "./client-error-body";
-import { classifyUpstreamCondition, upstreamConditionMessage, type UpstreamCondition, type UpstreamConditionEvidence } from "./upstream-condition";
+import { classifyUpstreamCondition, isClaudeVerificationNotice, upstreamConditionMessage, type UpstreamCondition, type UpstreamConditionEvidence } from "./upstream-condition";
 
 type Rec = Record<string, unknown>;
 const STATUS_TYPES: ReadonlyMap<number, string> = new Map([
@@ -77,15 +78,25 @@ export interface OwnedAnthropicErrorOptions {
 export function ownedAnthropicErrorPayload(options: OwnedAnthropicErrorOptions): Rec {
   const type = ANTHROPIC_ERROR_TYPES.get(options.type ?? "")
     ?? STATUS_TYPES.get(options.status) ?? (options.status >= 500 ? "api_error" : "invalid_request_error");
-  const code = options.code === "thread_unsupported_request" ? undefined : ANTHROPIC_ERROR_CODES.get(options.code ?? "");
+  const code = options.code === "combo_unavailable" && options.localError && isProxyError(options.localError)
+    ? options.code : ANTHROPIC_ERROR_CODES.get(options.code === "thread_unsupported_request" ? "" : options.code ?? "");
   const message = options.overflow ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE
     : options.localError && isProxyError(options.localError) ? fixedLocalMessage(options.localError, options.evidence.code ?? code, options.evidence.type) ?? options.localError.message
     : actionableRefusalMessage(options.evidence, code ?? null, options.contract)
       ?? (options.contract ? CLIENT_ERROR_CONTRACTS[options.contract] : undefined)
+      // The same fixed proxy sentences the Chat presenter passes through (ownedChatErrorPayload).
+      ?? (options.contract === undefined ? fixedProxyErrorMessage(options.evidence.message) : undefined)
       ?? (options.condition ? upstreamConditionMessage(options.condition) : undefined)
       ?? clientErrorCodeMessage(code)
-      ?? upstreamConditionMessage(classifyUpstreamCondition(options.evidence) ?? "upstream_failed");
+      ?? claudeUpstreamConditionMessage(options.evidence);
   return { type: "error", error: { type, message, ...(code ? { code } : {}) } };
+}
+function claudeUpstreamConditionMessage(evidence: UpstreamConditionEvidence): string {
+  const condition = classifyUpstreamCondition(evidence) ?? "upstream_failed";
+  if (condition === "account_verification_required" && isClaudeVerificationNotice(evidence)) {
+    return "Anthropic requires account verification before Claude can reply. Open the Anthropic Verification Portal: https://portal.anthropic.com/verify";
+  }
+  return upstreamConditionMessage(condition);
 }
 export function ownedAnthropicErrorResponse(options: OwnedAnthropicErrorOptions, legacy?: Rec): Response {
   const response = Response.json(ownedAnthropicErrorPayload(options), { status: options.status, headers: { "Content-Type": "application/json" } });
@@ -152,7 +163,9 @@ export async function normalizeMessagesProxyRefusal(req: Request, response: Resp
   if (message === undefined) throw new Error("Unknown local Messages presentation");
   const original = await response.clone().json() as Rec;
   const error = original.error as Rec;
-  const next = { ...error, message: messagesOverflowPresentation(error.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : message };
+  // A combo refusal keeps the earliest recovery the Responses body names; the header is already clamped seconds.
+  const presented = kind === "combo" ? appendClientRetryIn(message, response.headers.get("retry-after")) : message;
+  const next = { ...error, message: messagesOverflowPresentation(error.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : presented };
   if (kind === "scope") delete (next as Rec).model;
   const headers = new Headers(response.headers); headers.delete("content-length");
   const out = carryProxyError(response, carryReplayRefusal(response, new Response(JSON.stringify({ ...original, error: next }), { status: response.status, headers })));

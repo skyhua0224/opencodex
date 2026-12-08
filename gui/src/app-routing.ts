@@ -92,11 +92,11 @@ export function canonicalHashPath(hash: string): string {
 export const DASHBOARD_TAB_HASHES = ["dashboard/providers", "dashboard/models"] as const;
 
 /**
- * Models owns four tabs: the catalog, Combos, Routing, and Compatibility. The catalog
- * is the bare `#models`, so it has no suffix entry here - same convention Dashboard
+ * Models owns five tabs: the catalog, Overall, Combos, Routing, and Compatibility. The
+ * catalog is the bare `#models`, so it has no suffix entry here - same convention Dashboard
  * uses for Overview and Logs uses for the log list.
  */
-export const MODELS_TAB_HASHES = ["models/combos", "models/routing", "models/compatibility"] as const;
+export const MODELS_TAB_HASHES = ["models/overall", "models/combos", "models/routing", "models/compatibility"] as const;
 /** Action deep link that opens the editable JEV Auto template in the Combos tab. */
 export const JEV_AUTO_CREATE_HASH = "models/combos/jev-auto";
 
@@ -136,6 +136,7 @@ export const INTEGRATION_TAB_HASHES = [
   "integrations/claude/desktop",
   "integrations/grok",
   "integrations/cursor",
+  "integrations/antigravity",
   "integrations/opencode",
   "integrations/pi",
   "integrations/gentle-shell",
@@ -180,7 +181,7 @@ export function hashBelongsToPage(rawHash: string, page: Page): boolean {
     || (page === "logs" && rawHash === "logs/debug")
     || (page === "startup" && rawHash === "startup/desktop")
     || (page === "usage" && rawHash === "usage/companion")
-    || (page === "codex-set" && (rawHash === "codex-set/prompt" || rawHash === "codex-set/desktop"))
+    || (page === "codex-set" && (rawHash === "codex-set/prompt" || rawHash === "codex-set/desktop" || rawHash === "codex-set/cli"))
     || (page === "models" && (
       (MODELS_TAB_HASHES as readonly string[]).includes(rawHash)
       || rawHash === JEV_AUTO_CREATE_HASH

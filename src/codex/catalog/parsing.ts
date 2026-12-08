@@ -1,4 +1,7 @@
 import type { VendorContextInference } from "./vendor-context";
+import type { MultiAgentMode, MultiAgentModelMode } from "../../types/multi-agent";
+export type { MultiAgentMode } from "../../types/multi-agent";
+import { multiAgentModelModeMatcher } from "../../config/multi-agent-surface";
 import { retainedNativeInheritanceTemplate } from "./native-template";
 export { findSupportedNativeTemplate } from "./native-template";
 import { isCodexControlPlaneModel } from "../control-plane-models";
@@ -105,6 +108,7 @@ export interface CatalogModel {
    */
   description?: string;
   owned_by?: string;
+  agyThoughtLevels?: import("../../adapters/agy-acp/options").AgyThoughtLevels;
   reasoningEfforts?: string[];
   supportsReasoning?: boolean;
   supportsThinkingToggle?: boolean;
@@ -226,6 +230,20 @@ export function isMediaGenerationModelId(id: string): boolean {
   return MEDIA_GEN_ID_RE.test(id);
 }
 
+/** OpenAI fine-tune IDs have the form ft:<base>:<organization>:<suffix>:<id>. */
+function openAiBaseModelId(id: string): string {
+  return id.startsWith("ft:") ? id.slice(3).split(":", 1)[0]! : id;
+}
+
+/** OpenAI lists dedicated endpoint models alongside models that accept Responses requests. */
+export function isOpenAiResponsesCatalogModel(id: string): boolean {
+  const base = openAiBaseModelId(id);
+  if (!base || isMediaGenerationModelId(base)) return false;
+  if (/^(?:text-embedding|(?:text|omni)-moderation|whisper|tts|gpt-(?:audio|realtime|live|transcribe|translate)|csam-classifier)(?:-|$)/i.test(base)) return false;
+  if (/^gpt-4o(?:-mini)?-(?:transcribe|tts|audio|realtime|search-preview)(?:-|$)/i.test(base)) return false;
+  return !/^(?:(?:text-)?(?:ada|babbage|curie|davinci)|gpt-3[.]5-turbo-instruct|gpt-5-search-api)(?:-|$)/i.test(base);
+}
+
 /**
  * Gemini image-capable chat models produce inline images within text responses
  * via the Responses API. Explicit allowlist only — a broad `/gemini/ && /image/`
@@ -244,7 +262,7 @@ function isGeminiImageChatModel(id: string): boolean {
 export function shouldExposeRoutedModel(model: CatalogModel): boolean {
   if (isRoutedModelCompatibilityExcluded(`${model.provider}/${model.id}`)) return false;
   if (isGeminiImageChatModel(model.id)) return true;
-  return !isMediaGenerationModelId(model.id);
+  return !isMediaGenerationModelId(model.provider === OPENAI_API_PROVIDER_ID ? openAiBaseModelId(model.id) : model.id);
 }
 
 /**
@@ -594,8 +612,6 @@ export function ensureStrictCatalogFields(
   return ensureAutoCompactTokenLimit(entry);
 }
 
-export type MultiAgentMode = "v1" | "default" | "v2";
-
 export interface MultiAgentModeOptions {
   /** Caller-owned source metadata already defines the default for these projected rows. */
   preserveDefaultMultiAgentVersion?: (entry: RawEntry) => boolean;
@@ -613,6 +629,11 @@ export interface MultiAgentModeOptions {
    * legitimate user- or provider-preserved pin, so the non-destructive read wins.
    */
   nativeDefaults?: ReadonlyMap<string, string | null>;
+  /**
+   * Per-model surfaces (`multiAgentModeByModel`, #8953), applied after the mode so a listed
+   * row keeps its own pin under every global mode, the native/routed hybrid included.
+   */
+  modelModes?: ReadonlyMap<string, MultiAgentModelMode>;
 }
 
 /** Catalog rows that run on the ChatGPT backend (encrypt v2 child tasks). */
@@ -665,12 +686,37 @@ export function applyRoutedCodexToolMode(
  * `keepNativeChatGptOnV1` only applies when `mode === "v2"`. It leaves Sol/Terra
  * (and other ChatGPT-native rows) on v1 so a native parent can still spawn a
  * routed child. See issue #92.
+ *
+ * `"v2-plaintext"` stamps every row v2, ChatGPT-native rows included -- the mode is
+ * the plaintext-delivery opt-in, so no native/routed split applies.
+ *
+ * `modelModes` then replaces the pin on each row it names. The pre-override value is
+ * recorded like any forced stamp, so removing an entry under `"default"` restores the row.
  */
 export function applyMultiAgentMode(
   entries: RawEntry[],
   mode: MultiAgentMode,
   v2FeatureEnabled = false,
   options: MultiAgentModeOptions = {},
+): RawEntry[] {
+  applyGlobalMultiAgentMode(entries, mode, v2FeatureEnabled, options);
+  if (options.modelModes === undefined || options.modelModes.size === 0) return entries;
+  const modeOf = multiAgentModelModeMatcher(options.modelModes);
+  for (const entry of entries) {
+    const modelMode = typeof entry.slug === "string" ? modeOf(entry.slug) : undefined;
+    if (modelMode === undefined) continue;
+    recordMultiAgentOrigin(entry);
+    // The plaintext literal is an OpenCodex mode, never a value Codex validates.
+    entry.multi_agent_version = modelMode === "v1" ? "v1" : "v2";
+  }
+  return entries;
+}
+
+function applyGlobalMultiAgentMode(
+  entries: RawEntry[],
+  mode: MultiAgentMode,
+  v2FeatureEnabled: boolean,
+  options: MultiAgentModeOptions,
 ): RawEntry[] {
   if (mode === "v2" && options.keepNativeChatGptOnV1 === true) {
     for (const entry of entries) {
@@ -686,7 +732,12 @@ export function applyMultiAgentMode(
       // A forced mode recorded what this row carried before it was overwritten; returning
       // to default consumes that record whichever branch below decides the row.
       const origin = takeMultiAgentOrigin(entry);
-      if (options.preserveDefaultMultiAgentVersion?.(entry)) continue;
+      if (options.preserveDefaultMultiAgentVersion?.(entry)) {
+        // A preserved row keeps its own value, which is the one recorded before any stamp.
+        if (typeof origin === "string") entry.multi_agent_version = origin;
+        else if (origin === null) delete entry.multi_agent_version;
+        continue;
+      }
       const slug = typeof entry.slug === "string" ? entry.slug : "";
       const nativeAlias = entry.opencodex_catalog_kind === CODEX_NATIVE_ALIAS_CATALOG_KIND;
       const routedNativeSlug = slug.startsWith(`${OPENAI_CODEX_PROVIDER_ID}/`)
@@ -743,9 +794,10 @@ export function applyMultiAgentMode(
     }
     return entries;
   }
+  const forcedVersion = mode === "v2-plaintext" ? "v2" : mode;
   for (const entry of entries) {
     recordMultiAgentOrigin(entry);
-    entry.multi_agent_version = mode;
+    entry.multi_agent_version = forcedVersion;
   }
   return entries;
 }

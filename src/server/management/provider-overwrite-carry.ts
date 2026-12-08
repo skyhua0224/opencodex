@@ -1,11 +1,15 @@
-import { nonBlankStringArrayConfigError, normalizeNonBlankStringArray } from "../../config/provider-validation";
+import { changedModelCapabilityProbeAxes, modelCapabilityProbesConfigError, nonBlankStringArrayConfigError, normalizeNonBlankStringArray, pruneModelCapabilityProbes } from "../../config/provider-validation";
 import {
   retryOn429PolicyConfigError,
   retryOnResetPolicyConfigError,
   transientRetryOn5xxPolicyConfigError,
 } from "../../config/load-degrade";
+import { providerTimeoutOverrideConfigError } from "../../config/schema/leaf-validators";
 import type { OcxProviderConfig } from "../../types";
 import { providerModelDiscoveryConfigError } from "../../providers/model-discovery-config";
+import { isConcreteCodexDaybreakModelId } from "../../providers/model-discovery-limits";
+
+const TIMEOUT_OVERRIDE_FIELDS = ["connectTimeoutMs", "stallTimeoutSec"] as const;
 
 /**
  * The retry policies. They are the one carried group the PATCH field mask did not know, and they
@@ -63,16 +67,30 @@ export const PROVIDER_COMPAT_CARRY_FIELDS = [
   // forward a tool the dropped unconditional list had denied.
   "unsupportedHostedTools",
   "unsupportedHostedToolsWithClientTools",
+  // Whether this gateway runs Claude Code's Advisor server tool (#8448): a fact about the upstream,
+  // so a move to another gateway must not keep forwarding it there.
+  "forwardAdvisorTool",
+  // The video job wire (#9110) is a fact about the upstream the form cannot send.
+  "videoApi",
   ...RETRY_POLICY_FIELDS,
 ] as const satisfies readonly (keyof OcxProviderConfig)[];
 
 export const PROVIDER_DISPLAY_CARRY_FIELDS = [
   "hideRawReasoning",
+  "rawReasoningAsSummary",
   // The Anthropic thinking display policy (#8363) is operator configuration the dashboard form
   // cannot send either, so an unrelated save must not silently return the model to the default.
   "thinkingDisplay",
   "modelThinkingDisplay",
+  // The experimental Anthropic per-message effort switch (#6895) is operator configuration the form
+  // cannot send; an unrelated save must not silently turn it off.
+  "perMessageEffort",
+  // The dashboard form omits these operator-configured transport budgets.
+  ...TIMEOUT_OVERRIDE_FIELDS,
 ] as const satisfies readonly (keyof OcxProviderConfig)[];
+
+/** Display policies that are plain booleans and can share one validation/patch branch. */
+const PROVIDER_BOOLEAN_DISPLAY_FIELDS = ["hideRawReasoning", "rawReasoningAsSummary"] as const satisfies readonly (keyof OcxProviderConfig)[];
 
 export type ProviderCompatCarryField = typeof PROVIDER_COMPAT_CARRY_FIELDS[number];
 type ProviderDisplayCarryField = typeof PROVIDER_DISPLAY_CARRY_FIELDS[number];
@@ -86,6 +104,17 @@ type ProviderDisplayCarryField = typeof PROVIDER_DISPLAY_CARRY_FIELDS[number];
 export const PROVIDER_DISCOVERY_CARRY_FIELDS = ["modelDiscovery"] as const satisfies readonly (keyof OcxProviderConfig)[];
 type ProviderDiscoveryCarryField = typeof PROVIDER_DISCOVERY_CARRY_FIELDS[number];
 
+/**
+ * OpenRouter provider routing. The dashboard form cannot send it (the routing panel saves it through
+ * PATCH), and it names inference providers of one upstream, so it follows the compatibility
+ * settings' destination rule: kept on a same-destination overwrite that omits it, dropped when the
+ * provider moves, where the validator would refuse it anyway (canonical OpenRouter over
+ * `openai-chat` only). A separate group because the compatibility cases probe a generic relay.
+ */
+export const PROVIDER_ROUTING_CARRY_FIELDS = ["openRouterRouting", "modelOpenRouterRouting"] as const satisfies
+  readonly (keyof OcxProviderConfig)[];
+type ProviderRoutingCarryField = typeof PROVIDER_ROUTING_CARRY_FIELDS[number];
+
 /** The only `reasoningWireFormat` value the adapters understand. */
 export const PROVIDER_REASONING_WIRE_FORMATS: readonly NonNullable<OcxProviderConfig["reasoningWireFormat"]>[] = [
   "gateway-object",
@@ -96,14 +125,20 @@ export const PROVIDER_REASONING_WIRE_FORMATS: readonly NonNullable<OcxProviderCo
  * omitted this" and "the registry supplied it" look the same.
  */
 export interface ProviderOverwriteSample {
-  readonly submitted: ReadonlySet<ProviderCompatCarryField | ProviderDisplayCarryField | ProviderDiscoveryCarryField>;
+  readonly submitted: ReadonlySet<
+    ProviderCompatCarryField | ProviderDisplayCarryField | ProviderDiscoveryCarryField | ProviderRoutingCarryField
+  >;
   readonly namesAuthMode: boolean;
 }
 
 export function sampleProviderOverwrite(provider: object): ProviderOverwriteSample {
   return {
-    submitted: new Set([...PROVIDER_COMPAT_CARRY_FIELDS, ...PROVIDER_DISPLAY_CARRY_FIELDS, ...PROVIDER_DISCOVERY_CARRY_FIELDS]
-      .filter(field => Object.hasOwn(provider, field))),
+    submitted: new Set([
+      ...PROVIDER_COMPAT_CARRY_FIELDS,
+      ...PROVIDER_DISPLAY_CARRY_FIELDS,
+      ...PROVIDER_DISCOVERY_CARRY_FIELDS,
+      ...PROVIDER_ROUTING_CARRY_FIELDS,
+    ].filter(field => Object.hasOwn(provider, field))),
     namesAuthMode: Object.hasOwn(provider, "authMode"),
   };
 }
@@ -139,7 +174,7 @@ export function providerOverwriteKeepsDestination(
 }
 
 /**
- * Carry the stored display policy on every overwrite, then the omitted compatibility settings
+ * Carry omitted operator settings on every overwrite, then the omitted compatibility settings
  * only when the destination is unchanged. `live` must be the row read after
  * the route's DNS await, so a PATCH that saved one of them during the wait is kept.
  */
@@ -157,7 +192,7 @@ export function carryProviderCompatFields(
     if (stored !== undefined) target[field] = stored !== null && typeof stored === "object" ? structuredClone(stored) : stored;
   }
   if (!providerOverwriteKeepsDestination(candidate, live, sample)) return;
-  for (const field of [...PROVIDER_COMPAT_CARRY_FIELDS, ...PROVIDER_DISCOVERY_CARRY_FIELDS]) {
+  for (const field of [...PROVIDER_COMPAT_CARRY_FIELDS, ...PROVIDER_DISCOVERY_CARRY_FIELDS, ...PROVIDER_ROUTING_CARRY_FIELDS]) {
     if (sample.submitted.has(field)) continue;
     const stored = live[field];
     if (stored === undefined) continue;
@@ -169,6 +204,21 @@ export function carryProviderCompatFields(
         ? structuredClone(stored)
         : stored;
   }
+}
+
+/**
+ * The batch editor merges onto the persisted row, so stored probe provenance rides along. Hold it
+ * to the same rule as PATCH and same-name POST: a new destination drops every flag, and a flag
+ * whose declaration the edit changed is dropped while the others stay.
+ */
+export function dropStaleEditorProbeProvenance(merged: OcxProviderConfig, persisted: OcxProviderConfig | undefined): void {
+  const probes = persisted?.modelCapabilityProbes;
+  if (!merged.modelCapabilityProbes || !persisted || !probes) return;
+  if (!providerOverwriteKeepsDestination(merged, persisted, { submitted: new Set(), namesAuthMode: true })) {
+    delete merged.modelCapabilityProbes;
+    return;
+  }
+  pruneModelCapabilityProbes(merged, changedModelCapabilityProbeAxes(probes, persisted, merged));
 }
 
 const REASONING_LIST_FIELDS = ["preserveReasoningContentModels", "requiresReasoningPlaceholderModels"] as const;
@@ -187,12 +237,17 @@ export function providerCompatFieldConfigError(provider: Record<string, unknown>
   if (provider.singleLeadingSystemMessage !== undefined && typeof provider.singleLeadingSystemMessage !== "boolean") {
     return "singleLeadingSystemMessage must be a boolean";
   }
-  const hideRawReasoning = provider.hideRawReasoning;
-  if (hideRawReasoning !== undefined && typeof hideRawReasoning !== "boolean") return "hideRawReasoning must be a boolean";
+  for (const field of PROVIDER_BOOLEAN_DISPLAY_FIELDS) {
+    const value = provider[field];
+    if (value !== undefined && typeof value !== "boolean") return `${field} must be a boolean`;
+  }
   const preserveResponses = provider.preserveResponsesReasoningContent;
   if (preserveResponses !== undefined && typeof preserveResponses !== "boolean") return "preserveResponsesReasoningContent must be a boolean";
   const promoteAdditionalTools = provider.promoteAdditionalTools;
   if (promoteAdditionalTools !== undefined && typeof promoteAdditionalTools !== "boolean") return "promoteAdditionalTools must be a boolean";
+  if (provider.forwardAdvisorTool !== undefined && typeof provider.forwardAdvisorTool !== "boolean") return "forwardAdvisorTool must be a boolean";
+  const probesError = modelCapabilityProbesConfigError(provider.modelCapabilityProbes);
+  if (probesError) return probesError;
   const wire = provider.reasoningWireFormat;
   if (wire !== undefined && !PROVIDER_REASONING_WIRE_FORMATS.includes(wire as never)) {
     return `reasoningWireFormat must be one of: ${PROVIDER_REASONING_WIRE_FORMATS.join(", ")}`;
@@ -209,8 +264,17 @@ export function providerCompatFieldConfigError(provider: Record<string, unknown>
 export function applyProviderCompatPatchFields(
   rawBody: Record<string, unknown>,
   next: OcxProviderConfig,
+  name: string,
 ): { touched: boolean } | { error: string } {
   let touched = false;
+  if (Object.hasOwn(rawBody, "codexDaybreakModel")) {
+    const value = rawBody.codexDaybreakModel;
+    if (name !== "openai") return { error: "codexDaybreakModel requires the canonical openai provider" };
+    if (value === null) delete next.codexDaybreakModel;
+    else if (isConcreteCodexDaybreakModelId(value)) next.codexDaybreakModel = value;
+    else return { error: "codexDaybreakModel must be a concrete GPT model ID or null" };
+    touched = true;
+  }
   for (const field of REASONING_LIST_FIELDS) {
     if (!Object.hasOwn(rawBody, field)) continue;
     const value = rawBody[field];
@@ -237,11 +301,12 @@ export function applyProviderCompatPatchFields(
     else return { error: "singleLeadingSystemMessage must be a boolean" };
     touched = true;
   }
-  if (Object.hasOwn(rawBody, "hideRawReasoning")) {
-    const value = rawBody.hideRawReasoning;
-    if (value === null) delete next.hideRawReasoning;
-    else if (typeof value === "boolean") next.hideRawReasoning = value;
-    else return { error: "hideRawReasoning must be a boolean" };
+  for (const field of PROVIDER_BOOLEAN_DISPLAY_FIELDS) {
+    if (!Object.hasOwn(rawBody, field)) continue;
+    const value = rawBody[field];
+    if (value === null) delete next[field];
+    else if (typeof value === "boolean") next[field] = value;
+    else return { error: `${field} must be a boolean` };
     touched = true;
   }
   if (Object.hasOwn(rawBody, "preserveResponsesReasoningContent")) {
@@ -256,6 +321,13 @@ export function applyProviderCompatPatchFields(
     if (value === null) delete next.promoteAdditionalTools;
     else if (typeof value === "boolean") next.promoteAdditionalTools = value;
     else return { error: "promoteAdditionalTools must be a boolean" };
+    touched = true;
+  }
+  if (Object.hasOwn(rawBody, "forwardAdvisorTool")) {
+    const value = rawBody.forwardAdvisorTool;
+    if (value === null) delete next.forwardAdvisorTool;
+    else if (typeof value === "boolean") next.forwardAdvisorTool = value;
+    else return { error: "forwardAdvisorTool must be a boolean" };
     touched = true;
   }
   if (Object.hasOwn(rawBody, "inferContextWindow")) {
@@ -291,6 +363,19 @@ export function applyProviderCompatPatchFields(
       const error = RETRY_POLICY_VALIDATORS[field](value);
       if (error) return { error };
       next[field] = structuredClone(value) as OcxProviderConfig[typeof field];
+    }
+    touched = true;
+  }
+  for (const field of TIMEOUT_OVERRIDE_FIELDS) {
+    if (!Object.hasOwn(rawBody, field)) continue;
+    const value = rawBody[field];
+    if (value === null) {
+      delete next[field];
+    } else {
+      const error = providerTimeoutOverrideConfigError({ [field]: value });
+      if (error) return { error };
+      // A named, non-null JSON field can only pass validation with an integer.
+      next[field] = value as number;
     }
     touched = true;
   }

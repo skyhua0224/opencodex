@@ -44,10 +44,11 @@ const USAGE = `Usage:
   ocx models selected <provider> [--set <id,id...>|--clear] [--json]
   ocx models preset show [--provider <name>] [--json]
   ocx models preset apply <provider> [--all] [--json]
-  ocx models new-policy [on|off] [--provider <name>] [--json]
+  ocx models new-policy [on|off|admit] [--provider <name>] [--json]
   ocx models new-arrivals [--json]
+  ocx models discover <provider> [--json]
 ${MODELS_CONTEXT_USAGE}
-  ocx models shadow <status|set> [model|-] [--enabled <on|off>] [--json]
+  ocx models shadow <status|set> [model|-] [--enabled <on|off>] [--follow-conversation <provider=model,...|off>] [--json]
   ocx models auto-review <status|set> [model|-] [--enabled <on|off>] [--json]
 
 Prices are USD per 1M tokens. Omitted cache rates default to 0.
@@ -355,7 +356,7 @@ async function setModelSettings(argv: string[], deps: RuntimeApiDeps): Promise<v
     if (Object.keys(patch).length > 0) {
       throw new CliUsageError("--reset clears every override and cannot be combined with other options", USAGE);
     }
-    for (const key of ["contextWindow", "inputModalities", "reasoningEfforts", "defaultReasoningEffort"]) patch[key] = null;
+    for (const key of ["contextWindow", "inputModalities", "responsesCustomTools", "reasoningEfforts", "defaultReasoningEffort"]) patch[key] = null;
   }
   if (Object.keys(patch).length === 0) throw new CliUsageError("at least one setting or --reset is required", USAGE);
   const result = await runtimeRequest<{ changed?: boolean; hasOverrides?: boolean; saved?: boolean; catalogRefresh?: { status?: string; retryable?: boolean } }>("/api/model-settings", {
@@ -507,7 +508,7 @@ async function newPolicy(argv: string[], deps: RuntimeApiDeps): Promise<void> {
   const state = args[0] && !args[0].startsWith("--") ? args.shift()!.toLowerCase() : undefined;
   const provider = takeOption(args, "--provider")?.trim();
   const wantsJson = takeFlag(args, "--json");
-  if (state !== undefined && state !== "on" && state !== "off") throw new CliUsageError("new policy must be on or off", USAGE);
+  if (state !== undefined && state !== "on" && state !== "off" && state !== "admit") throw new CliUsageError("new policy must be on, off or admit", USAGE);
   rejectArgs(args, USAGE);
   if (!state) {
     const result = await runtimeRequest<{ policy: string; providers: Record<string, string> }>("/api/model-discovery", {}, deps);
@@ -526,6 +527,36 @@ async function newArrivals(argv: string[], deps: RuntimeApiDeps): Promise<void> 
   const result = await runtimeRequest<{ recentArrivals: Record<string, Array<{ id: string; at: string; state: string }>> }>("/api/model-discovery", {}, deps);
   const lines = Object.entries(result.recentArrivals).flatMap(([provider, rows]) => rows.map(row => `${provider}/${row.id}  [${row.state}]  ${row.at}`));
   printData(result.recentArrivals, wantsJson, lines.length ? lines : ["no recent model arrivals"]);
+}
+
+interface DiscoverResult {
+  ok: boolean; provider: string; applicable?: boolean; reason?: string;
+  discovery?: { status: string; reason?: string; httpStatus?: number } | null;
+  liveModelCount?: number | null;
+  newArrivals?: Array<{ id: string; at: string; state: string }>;
+  recentArrivals?: Array<{ id: string; at: string; state: string }>;
+}
+
+async function discover(argv: string[], deps: RuntimeApiDeps): Promise<number | void> {
+  const args = [...argv]; const wantsJson = takeFlag(args, "--json");
+  const provider = args.shift()?.trim();
+  if (!provider) throw new CliUsageError("provider is required", USAGE);
+  rejectArgs(args, USAGE);
+  const result = await runtimeRequest<DiscoverResult>("/api/model-discovery/refresh", {
+    method: "POST", body: JSON.stringify({ provider }),
+  }, deps);
+  const lines: string[] = [];
+  if (result.applicable === false) lines.push(`${provider}: live discovery is off for this provider (${result.reason ?? "static catalog"})`);
+  else {
+    const status = result.discovery?.status === "failed"
+      ? `failed (${result.discovery.reason ?? "unknown"}${result.discovery.httpStatus ? ` ${result.discovery.httpStatus}` : ""})`
+      : result.discovery?.status ?? "unknown";
+    lines.push(`${provider}: discovery ${status}; ${result.liveModelCount ?? "?"} live models; ${result.newArrivals?.length ?? 0} new`);
+    for (const row of result.newArrivals ?? []) lines.push(`  new  ${provider}/${row.id}  [${row.state}]  ${row.at}`);
+  }
+  printData(result, wantsJson, lines);
+  // The server answers 200 with a failed discovery; scripts still need a nonzero exit.
+  if (result.applicable !== false && result.discovery?.status === "failed") return 1;
 }
 
 async function context(argv: string[], deps: RuntimeApiDeps): Promise<void> {
@@ -585,13 +616,32 @@ async function shadow(argv: string[], deps: RuntimeApiDeps): Promise<void> {
   if (action !== "set") throw new CliUsageError(`unknown shadow action ${action}`, USAGE);
   const modelRaw = args[0] && !args[0].startsWith("--") ? args.shift() : undefined;
   const enabled = takeBooleanOption(args, "--enabled");
+  const followRaw = takeOption(args, "--follow-conversation");
   rejectArgs(args, USAGE);
   const body: Record<string, unknown> = {};
   if (modelRaw !== undefined) body.model = modelRaw === "-" ? "" : modelRaw;
   if (enabled !== undefined) body.enabled = enabled;
-  if (Object.keys(body).length === 0) throw new CliUsageError("model and/or --enabled is required", USAGE);
+  if (followRaw !== undefined) body.followConversation = parseFollowConversation(followRaw);
+  if (Object.keys(body).length === 0) throw new CliUsageError("model, --enabled or --follow-conversation is required", USAGE);
   const result = await runtimeRequest("/api/shadow-call-settings", { method: "PUT", body: JSON.stringify(body) }, deps);
   printData(result, wantsJson, ["Shadow-call settings updated."]);
+}
+
+/** `anthropic=anthropic/claude-haiku-5-5,openai=gpt-6-luna`, or `off` to clear the map (#9096). */
+function parseFollowConversation(raw: string): Record<string, string> | null {
+  if (raw.trim().toLowerCase() === "off") return null;
+  // A null prototype keeps a key such as `__proto__` as data, so the server validates it.
+  const targets: Record<string, string> = Object.create(null);
+  for (const pair of raw.split(",")) {
+    const separator = pair.indexOf("=");
+    const providerName = pair.slice(0, separator).trim();
+    const model = pair.slice(separator + 1).trim();
+    if (separator <= 0 || !providerName || !model) {
+      throw new CliUsageError(`--follow-conversation expects provider=model pairs or off, got "${pair}"`, USAGE);
+    }
+    targets[providerName] = model;
+  }
+  return targets;
 }
 
 async function autoReview(argv: string[], deps: RuntimeApiDeps): Promise<number | void> {
@@ -648,6 +698,7 @@ export async function handleModelsRuntimeCommand(sub: string, argv: string[], de
   else if (sub === "preset") action = () => preset(argv, deps);
   else if (sub === "new-policy") action = () => newPolicy(argv, deps);
   else if (sub === "new-arrivals") action = () => newArrivals(argv, deps);
+  else if (sub === "discover") action = () => discover(argv, deps);
   else if (sub === "context") action = () => context(argv, deps);
   else if (sub === "shadow") action = () => shadow(argv, deps);
   else if (sub === "auto-review") action = () => autoReview(argv, deps);

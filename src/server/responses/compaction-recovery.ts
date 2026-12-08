@@ -16,6 +16,7 @@ import { buildCompactV1Output, decodeCompactionSummary, encodeCompactionSummary,
 import { decodeRetainedCompaction, encodeRetainedCompaction } from "../../responses/retained-compaction";
 import { collectReasoningTexts } from "../../responses/reasoning-retention";
 import { finishRequestAttempt, usageFromResponsesPayload, type RequestLogContext } from "../request-log";
+import { restoreLocalFailureState, takeLocalFailureState } from "../request-log-failure-detail";
 import { linkRequestSessionLane } from "../request-log-conversation";
 import { isNativePassthroughSseResponse, markNativePassthroughSseResponse, isEagerRelaySseResponse, markEagerRelaySseResponse } from "../relay";
 import type { HandleResponsesOptions } from "./core-options";
@@ -29,6 +30,17 @@ type Options = HandleResponsesOptions & { translatorBudget: TranslatorBudget };
 type Dispatch = (req: Request, config: OcxConfig, log: RequestLogContext, options: Options) => Promise<Response>;
 const MAX_BYTES = 32 * 1024 * 1024;
 const RETAINED_USER_CHARS = 80_000;
+/**
+ * Same-origin reset replay admits client-owned shell, computer and patch pairs, but cross-provider
+ * compaction recovery parses the input through `parseRequest`, which cannot preserve these items
+ * (and translated routes refuse `computer_call_output`). Keep them out of `portableBody`.
+ */
+const NON_PORTABLE_CLIENT_TOOL_HISTORY_TYPES: ReadonlySet<string> = new Set([
+  "local_shell_call", "local_shell_call_output",
+  "shell_call", "shell_call_output",
+  "computer_call", "computer_call_output",
+  "apply_patch_call", "apply_patch_call_output",
+]);
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const token = (value: unknown): string | undefined => typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value) ? value : undefined;
 
@@ -58,11 +70,16 @@ function settlePhysicalSends(log: RequestLogContext, budget: RequestExecutionBud
 
 function portableBody(body: Record<string, unknown>): boolean {
   if (!Array.isArray(body.input) || body.store === true || conversationCarriesUploadedFiles(body)) return false;
+  if (body.input.some(item => record(item) && typeof item.type === "string" && NON_PORTABLE_CLIENT_TOOL_HISTORY_TYPES.has(item.type))) return false;
   // Native ciphertext cannot be summarized by another provider. Never silently replace it with a note.
   if (body.input.some(item => record(item) && ["compaction", "compaction_summary", "context_compaction"].includes(String(item.type))
     && typeof item.encrypted_content === "string" && !item.encrypted_content.startsWith("ocx1:") && !decodeRetainedCompaction(item.encrypted_content))) return false;
+  // The replay check accepts these because a second send to the same origin only repeats the
+  // inference. Another provider is a different question: agent_message content can be backend
+  // ciphertext it cannot read (#9185).
+  if (body.input.some(item => record(item) && (item.type === "agent_message" || item.type === "configuration_update"))) return false;
   const input = body.input.filter(item => !record(item) || item.type !== "compaction_trigger");
-  return selfContainedResponsesBody({ ...body, store: false, input });
+  return selfContainedResponsesBody({ ...body, store: false, input }, { namelessClientTools: false });
 }
 
 function routed(route: RouteResult, kind: "compaction-v1" | "compaction-v2"): boolean {
@@ -230,15 +247,21 @@ export async function runWithCompactionRecovery(
     const sourceLog: Partial<Record<keyof RequestLogContext, unknown>> = {};
     const logFields = logCtx as unknown as Record<string, unknown>;
     for (const field of SOURCE_LOG_FIELDS) sourceLog[field] = logCtx[field];
+    // The source's local verdict leaves with it; a non-local detail stays as the source's own record.
+    const sourceLocal = takeLocalFailureState(logCtx);
+    const sourceDetail = logCtx.failureDetail;
     restoreSourceLog = (attemptStatus?: number) => {
       if (logCtx.activeAttempt) finishRequestAttempt(logCtx.activeAttempt, attemptStatus ?? sourceFailure!.status,
         Math.max(0, Date.now() - (logCtx.activeAttemptStartedAt ?? Date.now())), logCtx.activeAttempt.usage ?? logCtx.usage);
       delete logCtx.activeAttempt;
       delete logCtx.activeAttemptStartedAt;
+      // The fallback's own local verdict (mark and detail) must not describe the restored source.
+      if (takeLocalFailureState(logCtx).local && sourceDetail) logCtx.failureDetail = sourceDetail;
       for (const field of SOURCE_LOG_FIELDS) {
         if (sourceLog[field] === undefined) delete logFields[field];
         else logFields[field] = sourceLog[field];
       }
+      restoreLocalFailureState(logCtx, sourceLocal);
     };
     delete logCtx.activeAttempt;
     delete logCtx.activeAttemptStartedAt;

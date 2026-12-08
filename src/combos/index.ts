@@ -22,8 +22,11 @@ export {
 export {
   advanceComboAfterFailure,
   clearComboSelectionState,
+  comboExclusion,
   comboExclusionReasons,
+  comboTargetUnavailableCause,
   comboTargetSkipTrigger,
+  comboUnavailableDiagnostics,
   NoAvailableComboTargetsError,
   noteComboFailure,
   noteComboSuccess,
@@ -34,7 +37,9 @@ export {
   snapshotComboQuotaCooldowns,
   tryPickComboModel,
   UnknownComboError,
+  type ComboExclusion,
   type ComboPick,
+  type ComboUnavailableDiagnostics,
   type QuotaInactiveReason,
 } from "./resolve";
 export {
@@ -42,6 +47,7 @@ export {
   comboCooldownRetryAfterSeconds,
   COMBO_REQUEST_RATE_COOLDOWN_MS,
   coolComboTarget,
+  coolComboTargetForCommittedTerminal,
   earliestComboCooldown,
   earliestComboCooldownExpiry,
   isComboTargetInCooldown,
@@ -60,6 +66,8 @@ export {
   noteProviderSuccess,
   type ComboFailureDecision,
   type ComboFailureCooldownScope,
+  type CommittedTerminalCooldownFacts,
+  type CommittedTerminalServingAttempt,
 } from "./failover";
 export {
   comboIdFromRawBody,
@@ -68,6 +76,14 @@ export {
   resetComboEffortWarningStateForTests,
 } from "./request";
 export { earliestQuotaResetAt, quotaResetRemainingMs } from "./reset-window";
+export {
+  comboAdvertisesEffortUnion,
+  comboAdvertisesMaxContextWindow,
+  comboContextWindowPolicy,
+  normalizeComboContextWindowPolicy,
+  unionEfforts,
+  unionStrings,
+} from "./capability-policy";
 export {
   buildJevRouteQuestion,
   buildJevState,
@@ -79,6 +95,7 @@ export {
   jevRouteOptions,
   parseJevDecision,
   resolveJevDecision,
+  type BuildJevStateOptions,
   type JevCandidate,
   type JevDecision,
   type JevDecisionBackend,

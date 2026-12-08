@@ -22,6 +22,11 @@ l'interface contre un proxy déjà actif :
 
 ```bash
 ocx start
+```
+
+Laissez le proxy actif dans ce terminal. Dans un second terminal, lancez le serveur de développement du dashboard :
+
+```bash
 bun run dev:gui
 ```
 
@@ -39,7 +44,7 @@ remplissage automatique. Le tableau de bord lui-même ne conserve le jeton qu'en
 dans `localStorage` ni dans `sessionStorage` ; son enregistrement dépend entièrement du navigateur ou du
 gestionnaire de mots de passe.
 
-**Mémoriser cet appareil** est désactivé par défaut. Sur un tableau de bord HTTPS direct (ou en boucle locale), le serveur échange le jeton administrateur contre un cookie d’appareil HttpOnly, SameSite=Strict et une preuve distincte stockée dans le localStorage de ce site. Le cookie est Secure en HTTPS et limité à l’hôte. Ni le cookie ni la preuve ne sont le jeton administrateur, et aucun ne fonctionne seul. Les cookies sont partagés entre les ports d’un même nom d’hôte ; la preuve, limitée à l’origine, lie l’appareil mémorisé à l’origine de ce tableau de bord. Préférez tout de même un nom d’hôte dédié. Le jeton administrateur n’est jamais écrit dans localStorage ou sessionStorage. Si le stockage du navigateur est indisponible ou ne peut enregistrer la preuve, la mémorisation est signalée comme indisponible. Pour un tableau de bord autonome derrière un proxy inverse qui termine TLS, OpenCodex voit une requête HTTP simple et refuse donc la mémorisation pour cette adresse ; la fenêtre de connexion l’explique et désactive l’option, et la connexion sans mémorisation fonctionne toujours. Un écouteur de gestion Hub de confiance fait exception et peut toujours mémoriser les appareils.
+**Mémoriser cet appareil** est désactivé par défaut. Sur un tableau de bord HTTPS direct (ou en boucle locale), le serveur échange le jeton administrateur contre un cookie d’appareil HttpOnly, SameSite=Strict et une preuve distincte stockée dans le localStorage de ce site. Le cookie est Secure en HTTPS et limité à l’hôte. Ni le cookie ni la preuve ne sont le jeton administrateur, et aucun ne fonctionne seul. Les cookies sont partagés entre les ports d’un même nom d’hôte ; la preuve, limitée à l’origine, lie l’appareil mémorisé à l’origine de ce tableau de bord. Préférez tout de même un nom d’hôte dédié. Le jeton administrateur n’est jamais écrit dans localStorage ou sessionStorage. Si le stockage du navigateur est indisponible ou ne peut enregistrer la preuve, la mémorisation est signalée comme indisponible. Pour un tableau de bord autonome derrière un proxy inverse qui termine TLS, OpenCodex voit une requête HTTP simple et refuse donc la mémorisation pour cette adresse ; la fenêtre de connexion l’explique et désactive l’option, et la connexion sans mémorisation fonctionne toujours. Un écouteur de gestion Hub de confiance fait exception et peut toujours mémoriser les appareils. Exception : en mode autonome, le réglage `dashboardTrustedProxy` autorise la mémorisation à travers ce seul proxy (origine HTTPS exacte, adresses IP du proxy et en-têtes de confiance ; voir « Remember behind a reverse proxy » dans la version anglaise du guide).
 
 Le fichier privé dashboard-sessions.json conserve les empreintes du cookie, de la preuve, du jeton administrateur et de l’identité du navigateur, l’origine du serveur et une expiration fixe de 30 jours. La relance de l’application Safari reprend une session courte tant que cet appareil reste autorisé. Les sessions mémorisées ne peuvent pas approuver les actions de consentement : étoile GitHub, consommation de crédits de réinitialisation, modification des couches de prompt, connexion Meta Muse, changements de compatibilité du bureau ou validation des quotas. Utilisez une nouvelle session locale ou appairée pour ces actions. Les tableaux de bord relayés, inter-origines ou HTTP distant ne prennent pas en charge la mémorisation. L’expiration, un changement d’identité du navigateur ou la rotation du jeton suivie d’un redémarrage imposent une nouvelle connexion.
 
@@ -131,18 +136,33 @@ uniquement si la liste d'autorisation de son fournisseur l'inclut — ou si aucu
 s'il n'est pas désactivé. Activer un modèle réconcilie atomiquement les deux filtres ; **Tout activer** efface
 la liste d'autorisation du fournisseur afin que les modèles découverts ultérieurement soient eux aussi actifs.
 
+L’onglet **Tous** (`#models/overall`) affiche dans une seule liste tous les modèles de tous les
+fournisseurs, dans l’ordre du catalogue, avec un champ de recherche, un filtre **Tous** / **Activés** /
+**Désactivés** et le même commutateur. Les deux onglets lisent le même état et partagent une file
+d’enregistrement : un changement fait dans l’un apparaît aussitôt dans l’autre.
+
+Attendez la confirmation avant de quitter **Modèles** ou de changer de serveur : les modifications
+en file d’attente et non encore envoyées sont abandonnées au départ.
+
 ### Gérer les modèles dans l’espace fournisseur
 
-Dans l’onglet **Modèles** d’un fournisseur, **Supprimer** retire la définition personnalisée
-stockée. Le modèle natif ou découvert sous-jacent peut alors réapparaître ; le nombre de modèles
-peut donc rester identique. **Masquer** change uniquement la visibilité dans le catalogue, sans
-supprimer la définition ni modifier la politique de routage direct. **Gérer la visibilité dans
-Modèles** ouvre la page **Modèles** pour rétablir la visibilité, même si l’onglet du fournisseur
-ne contient plus aucune ligne.
+L’onglet **Modèles** d’un fournisseur liste tous ses modèles, y compris ceux qui sont désactivés,
+chacun avec le même commutateur que la page **Modèles** ; les deux pages lisent et écrivent le même
+état. Un commutateur enregistre immédiatement. Tant que cet enregistrement et le rechargement qui
+suit ne sont pas terminés, les autres commutateurs, **Ajouter** et **Supprimer** attendent : une
+seule modification est en cours à la fois, et choisir un autre fournisseur ne l’annule pas. Quitter
+la page **Fournisseurs** avant la fin peut en revanche annuler la requête ; le chargement suivant
+indique si elle a été enregistrée.
+Désactiver un modèle change uniquement la visibilité dans le catalogue, sans supprimer la définition
+ni modifier la politique de routage direct. **Gérer la visibilité dans Modèles** ouvre la page
+**Modèles**.
 
-**Ajouter** enregistre une définition personnalisée sans effacer un masquage existant ni les
-règles de sélection du fournisseur. Un modèle enregistré peut donc rester masqué. Si le modèle
-est déjà connu, gérez sa visibilité dans **Modèles**. Un enregistrement confirmé reste valable
+**Supprimer** retire la définition personnalisée stockée. Le modèle natif ou découvert sous-jacent
+peut alors réapparaître ; le nombre de modèles peut donc rester identique.
+
+**Ajouter** enregistre une définition personnalisée sans annuler une désactivation existante ni les
+règles de sélection du fournisseur. Un modèle enregistré peut donc rester désactivé ; activez-le avec
+son commutateur. Un enregistrement confirmé reste valable
 même si l’actualisation du catalogue échoue : suivez le message d’actualisation au lieu d’ajouter
 le modèle à nouveau. Si la modification n’est pas confirmée, actualisez l’état des modèles avant
 de réessayer.
@@ -151,6 +171,12 @@ Le compteur du fournisseur indique le nombre d’entrées uniques non désactiv�
 courant renvoyé par le serveur, avant recherche ou limitation de l’affichage. Il ne mesure ni la
 liste d’autorisation ni les résultats de découverte en direct et ne prouve pas l’origine d’une
 entrée. Les badges de sélection et les informations de découverte restent distincts.
+
+Ce compteur apparaît dans la liste des fournisseurs. L’en-tête de l’onglet **Modèles** du
+fournisseur indique plutôt combien de modèles sont activés sur le total : le total compte chaque
+entrée listée, y compris les modèles désactivés, et un modèle est activé selon la même règle que
+sur la page **Modèles** : il n’est pas désactivé, et c’est un modèle natif, son fournisseur n’a pas
+de liste d’autorisation, ou cette liste l’inclut.
 
 ## Sélecteur de délégation et routage des créations de sous-agents
 

@@ -130,7 +130,10 @@ The checkpoint instruction digest includes the format, so a changed schema force
 ## Cursor parameterized models
 
 `src/adapters/cursor/catalog.ts` splits thinking/effort variants at the last `-thinking-`
-delimiter and validates its suffix once. `src/adapters/cursor/claude-id.ts` recognizes the
+delimiter and validates its suffix once, and also recognizes dotted or version-first flat
+effort-suffixed Claude wire ids (such as `claude-fable-5.1-high` or `claude-opus-5.5-xhigh`)
+during parsing, live-discovery availability matching, and roster spelling preservation.
+`src/adapters/cursor/claude-id.ts` recognizes the
 numeric Claude base before parsing thinking, fast, and effort markers with linear string
 operations. Both retain legacy spelling, marker precedence, and unknown-ID behavior;
 `tests/providers/cursor/cursor-catalog.test.ts` and
@@ -208,8 +211,16 @@ and system/developer digest that match exactly one snapshot for that same
 conversation. Headerless requests without a stable owner full-replay. Isolated helper/shadow turns
 never join the parent or sibling conversation. An explicit missing checkpointRef full-replays. Compaction, account or model mismatch, missing refs, decode failures, and
 invalid_argument recovery keep the existing full-replay path. previous_response_id may select a
-branch's opaque checkpointRef; it is never a Cursor conversation ownership key. Cursor Connect still
-does not expose authoritative cache_read_tokens.
+branch's opaque checkpointRef; it is never a Cursor conversation ownership key. When newer
+Cursor servers emit authoritative token fields on `TurnEndedUpdate` (fields 1–5) or
+`ModelCallCompletedUpdate` (`InteractionUpdate` field 31), `src/adapters/cursor/wire-extensions.ts`
+decodes them from preserved unknown fields so `protobuf-events.ts` surfaces authoritative
+`inputTokens`, `outputTokens`, `cachedInputTokens`/`cacheReadInputTokens`,
+`cacheCreationInputTokens`, and `reasoningOutputTokens` while keeping checkpoint
+`totalTokens` active-context semantics intact when a checkpoint also arrived; `ThinkingNoteUpdate`
+(field 28) emits thinking deltas and newer progress frames (`routed_model`,
+`tool_requests_listed`, `model_call_completed`, `ttft_breakdown`) emit liveness heartbeats.
+Coverage lives in `tests/providers/cursor/cursor-wire-extensions.test.ts`.
 
 > Decision record: [ADR-0054](../decisions/ADR-0054-cursor-conversation-checkpoint-reuse.md)
 
@@ -261,9 +272,16 @@ replay of available raw history; the same limits and final overflow error still 
 Token estimation includes retained external root blobs, including checkpoint-carried roots.
 Missing or invalid UTF-8 blobs are skipped with bounded provider diagnostics; estimating does not
 alter blob-retention metrics.
-Root-echo eligibility is `cursorNeedsExternalToolContinuation`, which includes native
-`composer-2.5` and `composer-2.5-fast`, not only external wire models, so the restoration reaches
-every replay that carries an invocation line. Coverage lives in
+Root-echo eligibility is `cursorReplaysToolResultInRoot` (`src/adapters/cursor/discovery.ts`): every
+`cursorNeedsExternalToolContinuation` model, which includes native `composer-2.5` and
+`composer-2.5-fast`, plus the Auto router (wire `default`, any routing level), so the restoration
+reaches every replay that carries an invocation line. Auto keeps its bare `resumeAction`, but
+without the result in root text it asked to run the same successful command again instead of
+answering (#8538); that reverses the #2318 omission, whose envelope echo the filter below now
+catches. Continuation action selection and checkpoint retention stay on
+`cursorNeedsExternalToolContinuation`: Auto's checkpoint carries pending tool state that full
+replay does not rebuild, so elided root text must not discard it.
+`tests/providers/cursor/cursor-auto-tool-result-replay.test.ts` covers Auto. Coverage lives in
 `tests/providers/cursor/cursor-tool-result-invocation.test.ts`.
 
 ## Cursor executable tool schema ownership
@@ -372,6 +390,11 @@ marker and remaining echo tail. A harmless partial suffix is flushed on normal c
 a distinctive truncated marker at end is dropped. `CursorMidstreamEchoObserver` still
 records findings, and eligible non-isolated turns remint the conversation id for the NEXT
 turn. The current send is never retried because leading prose may already have escaped.
+The unresolved marker uses the shared [pending-line bound](../transports/byte-accounting.md#stream-buffer-accounting),
+including trailing whitespace. Overflow terminates the turn with 502 `translation_buffer_limit`
+and closes the transport; it does not release the held candidate or emit a successful terminal.
+`tests/providers/cursor/cursor-auto-tool-result-replay.test.ts` exercises this through the Auto
+adapter with a tool result in history and an injected transport, without an upstream resend.
 Markers inside a Markdown fenced code block are quoted examples. Fences follow CommonMark: an
 opener is a run of at least three backticks or tildes indented at most three spaces, and only a run
 of the same character, at least as long and followed by nothing but whitespace, closes it. A marker
@@ -383,7 +406,7 @@ replay scrub keeps a marker line only inside a fence that closes later in the st
 (`closedFenceLines`), and the remint follows the filter's verdict (a confirmed echo, or a fenced marker
 released by hold overflow): `CursorMidstreamEchoObserver` findings are diagnostics only. The filter and the next-turn remint
 are armed for every model that replays tool results as root text
-(`cursorNeedsExternalToolContinuation`, which includes the native-wire composer-2.5 builds);
+(`cursorReplaysToolResultInRoot`, which includes the native-wire composer-2.5 builds and Auto);
 the opening-bytes prefix retry stays external-only, because its corrective continuation text is
 encoded for external wire models alone.
 
@@ -451,3 +474,24 @@ because a later deadline still produces the same message. The firing half needs 
 on real timers in the same file: silence after the first frame, the progress budget alone failing a
 turn when the silence budget is out of reach, and `turnEnded` cancelling the watchdog while the
 server holds the stream open.
+
+## Structured ErrorDetails, compressed Connect frames, and H2 GOAWAY
+
+`src/adapters/cursor/error-details.ts` decodes Cursor's `aiserver.v1.ErrorDetails` enum values
+into code-owned classifications without forwarding untrusted
+upstream text, URLs, or buttons, leaving `ERROR_MODEL_BLOCKED` (58) exclusively with
+`src/adapters/cursor/policy-error.ts`. Connect status-code category gating prevents mismatched
+details from overriding explicit Connect codes. `src/adapters/cursor/http1-bidi.ts` reads a
+bounded error body (16 KiB) on non-200 `RunSSE` and `BidiAppend` responses to preserve Connect
+JSON errors and `ErrorDetails`, and `live-transport.ts` decodes numeric gRPC trailer statuses
+plus percent-encoded `grpc-message` values. Coverage lives in
+`tests/providers/cursor/cursor-error-details.test.ts`.
+
+`src/adapters/cursor/connect-decompress.ts` handles `CONNECT_FLAG_COMPRESSED` (`0x01`) frames
+bounded by `CURSOR_MAX_EFFECTIVE_CONNECT_PAYLOAD_BYTES` (rejecting decompression bombs with
+`payload_too_large` and failing closed on unknown encodings). `src/adapters/cursor/live-transport.ts`
+detaches its `AbortSignal` listener upon settlement and fails fast on HTTP/2 `GOAWAY` frames that
+reject the active stream. `src/adapters/cursor/h2-pool.ts` evicts sessions on `GOAWAY` and
+`frameError`, letting accepted streams (`id <= lastStreamID`) finish on graceful `NO_ERROR`
+`GOAWAY` while immediately destroying rejected or errored streams. Coverage lives in
+`tests/providers/cursor/cursor-transport-hardening.test.ts`.

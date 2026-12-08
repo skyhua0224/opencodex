@@ -3,7 +3,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { codexAccountGatedCanonicalWireModel } from "../../src/server/responses/core";
+import { isCodexDaybreakAlias } from "../../src/server/responses/core";
 import type { BundledCatalogDeps } from "../../src/codex/catalog/bundled";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } from "../../src/codex/catalog/native-models";
 import { isGpt56NativeSlug } from "../../src/codex/catalog/effort";
@@ -3896,7 +3896,7 @@ describe("Codex catalog routed normalization", () => {
     } as never)).toBe(false);
 
     // Never rewritten to another model on the wire: the leaked slug IS the API id.
-    expect(codexAccountGatedCanonicalWireModel(NATIVE_GPT6_ASTRA_MODEL)).toBeUndefined();
+    expect(isCodexDaybreakAlias(NATIVE_GPT6_ASTRA_MODEL)).toBeFalse();
   });
 
   test("configured ChatGPT-forward Daybreak gets Sol native metadata without API-key crossover", async () => {
@@ -6208,6 +6208,7 @@ describe("Codex catalog routed normalization", () => {
     };
     enrichProviderFromRegistry("GLM", opinionated);
     expect(opinionated.modelSupportsReasoningSummaries).toEqual({
+      "glm-5.4": true, "glm-5.4[1m]": true,
       "glm-5.2": false,
       "glm-5.2[1m]": true,
       "glm-5.3": true,
@@ -6847,7 +6848,7 @@ describe("OpenAI API trusted catalog augmentation", () => {
     "gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
     "gpt-5.6-sol-pro", "gpt-5.6-terra-pro", "gpt-5.6-luna-pro",
     "daybreak-red-latest", "daybreak-blue-latest",
-    "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
+    "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
   ];
 
   test("Astra API registry metadata reaches the emitted catalog independently of native limits", async () => {
@@ -6870,25 +6871,7 @@ describe("OpenAI API trusted catalog augmentation", () => {
     expect(buildCatalogEntries(nativeTemplate(), [], blocked).find(row => row.slug === "openai-apikey/gpt-6-astra")?.service_tiers).toBeUndefined();
   });
 
-  test("rebuilds the exact registry rows after partial/conflicting successful discovery", () => {
-    const rows = augmentRoutedModelsWithRegistryOpenAiApiRows([
-      { provider: "openai-apikey", id: "gpt-5.6-sol", contextWindow: 1, maxInputTokens: 1, inputModalities: ["text"], reasoningEfforts: ["low"], owned_by: "live" },
-      { provider: "openai-apikey", id: "unrelated-live-model", contextWindow: 999 },
-      { provider: "openai", id: "gpt-5.6-sol", contextWindow: 372_000 },
-    ], openAiApiCatalogConfig());
-
-    expect(rows.filter(row => row.provider === "openai-apikey").map(row => row.id)).toEqual(exactIds);
-    expect(rows.find(row => row.provider === "openai-apikey" && row.id === "gpt-5.6-sol")).toMatchObject({
-      contextWindow: 1_050_000,
-      maxInputTokens: 922_000,
-      maxOutputTokens: 128_000,
-      inputModalities: ["text", "image"],
-      reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-    });
-    expect(rows.find(row => row.provider === "openai" && row.id === "gpt-5.6-sol")?.contextWindow).toBe(372_000);
-  });
-
-  test("actual live discovery path reconnects omitted rows and removes unrelated models", async () => {
+  test("actual live discovery path reconnects omitted rows and keeps models the registry does not list", async () => {
     const calls: string[] = [];
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     globalThis.fetch = async input => {
@@ -6898,7 +6881,10 @@ describe("OpenAI API trusted catalog augmentation", () => {
       return Response.json({
         data: [
           { id: "gpt-5.6-sol", owned_by: "live-openai", context_length: 123 },
-          { id: "unrelated-live-model", owned_by: "live-openai", context_length: 999 },
+          { id: "gpt-future", owned_by: "live-openai", context_length: 32_768 },
+          { id: "ft:gpt-future:org:my-image-assistant:abc" },
+          ...["text-embedding-3-small", "omni-moderation-latest", "gpt-4o-mini-tts", "gpt-realtime", "gpt-transcribe-2",
+            "gpt-translate-2", "csam-classifier-v1", "gpt-image-1", "ft:davinci-002:org:custom:abc"].map(id => ({ id })),
         ],
       });
     };
@@ -6909,8 +6895,7 @@ describe("OpenAI API trusted catalog augmentation", () => {
       const rows = await gatherRoutedModels(openAiApiCatalogConfig({ liveModels: true, allowPrivateNetwork: true }));
       const apiRows = rows.filter(row => row.provider === "openai-apikey");
       expect(calls).toEqual(["https://api.openai.com/v1/models"]);
-      expect(apiRows.map(row => row.id)).toEqual([...exactIds].sort());
-      expect(apiRows.some(row => row.id === "unrelated-live-model")).toBe(false);
+      expect(apiRows.map(row => row.id)).toEqual([...exactIds, "ft:gpt-future:org:my-image-assistant:abc", "gpt-future"].sort());
       for (const row of apiRows.filter(row => row.id.startsWith("gpt-5.6"))) {
         expect(row).toMatchObject({
           contextWindow: 1_050_000,
@@ -6941,9 +6926,9 @@ describe("OpenAI API trusted catalog augmentation", () => {
     }
   });
 
-  test("trusted OpenAI API reconstruction is authoritative after discovery failure", async () => {
+  test.each([[200, "authoritative"], [503, "degraded"]] as const)("an OpenAI API %i roster is %s during catalog sync", async (status, state) => {
     const warning = spyOn(console, "warn").mockImplementation(() => {});
-    globalThis.fetch = async () => new Response("{}", { status: 503 });
+    globalThis.fetch = async () => Response.json({ data: [] }, { status });
     const outcomes: Array<{ provider: string; state: "authoritative" | "degraded" }> = [];
     try {
       const rows = await gatherRoutedModels(
@@ -6952,24 +6937,24 @@ describe("OpenAI API trusted catalog augmentation", () => {
       );
       expect(rows.filter(row => row.provider === "openai-apikey").map(row => row.id))
         .toEqual([...exactIds].sort());
-      expect(outcomes).toEqual([{ provider: "openai-apikey", state: "authoritative" }]);
+      expect(outcomes).toEqual([{ provider: "openai-apikey", state }]);
 
       const routed = buildCatalogEntries(nativeTemplate(), [], rows);
-      const ghost = {
+      const previouslyDiscovered = {
         ...nativeTemplate(),
-        slug: "openai-apikey/removed-ghost",
+        slug: "openai-apikey/gpt-previously-discovered",
         description: "Routed via opencodex → openai-apikey (openai-apikey).",
       };
       const degraded = new Set(outcomes
         .filter(outcome => outcome.state === "degraded")
         .map(outcome => outcome.provider));
       const merged = mergeObservedForTest({
-        catalogModels: [nativeTemplate(), ghost],
+        catalogModels: [nativeTemplate(), previouslyDiscovered],
         routedEntries: routed,
         gatheredProviderNames: new Set(["openai-apikey"]),
         degradedProviderNames: degraded,
       });
-      expect(merged.some(entry => entry.slug === "openai-apikey/removed-ghost")).toBe(false);
+      expect(merged.some(entry => entry.slug === previouslyDiscovered.slug)).toBe(state === "degraded");
     } finally {
       warning.mockRestore();
     }

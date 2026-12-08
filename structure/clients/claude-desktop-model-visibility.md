@@ -16,8 +16,7 @@ The selection is kept apart from three other settings:
   profile.
 - **Provider-wide visibility.** `disabledModels` and provider model lists still decide what is
   available at all. The selection can only narrow what Desktop lists from that set.
-- **Other clients.** Only the static and hybrid Desktop writers read the selection. Claude Code,
-  Codex and `/v1/models` discovery are unchanged. Discovery-only mode emits no static list, so the
+- **Other clients.** The static and hybrid Desktop writers and the first-party picker catalog loader (`loadPickerRoutesFromCatalog` in `src/server/index/claude-intercept-lifecycle.ts`) read the selection. Codex and `/v1/models` discovery are unchanged. Discovery-only mode emits no static list, so the
   selection does not apply to it.
 
 ## Where it applies
@@ -28,6 +27,16 @@ the local gateway writer (`writeDesktop3pConfig`, which reads the latest config 
 catalog-driven refreshes, and the hub's `wantsDesktopConfig` export, which connected clients
 write verbatim. The decode registry keeps hidden routes, so a running Desktop session that still
 sends a just-hidden alias keeps routing.
+
+`src/server/index/serve-options.ts` checks whether the shared discovery inputs are still current.
+`src/server/index/anthropic-model-listing.ts` renders the Desktop snapshot and Anthropic listings,
+and installs Desktop aliases only while those inputs are current.
+When discovery is superseded or uses a detached policy projection, the Desktop config endpoint
+returns HTTP 503 with `desktop_snapshot_busy` and `Retry-After: 1`. Connected apply leaves the
+current profile byte-identical.
+Anthropic discovery with Desktop IDs still returns the visible rows whose IDs resolve to the same
+routes through the installed registry. `tests/server/server-new-model-policy-arrival.test.ts`
+covers cold and warm retries, alias registry isolation, and entitlement withdrawal.
 
 When a hidden row was a family default, the first remaining member of that family takes the role.
 Defaults are moved back to the front, which keeps the order `renderDesktopProfile` writes. A

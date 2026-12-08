@@ -136,10 +136,12 @@ for (const outcome of ["false", "throw", "promise"] as const) test(`async transa
 
 test("production pinned caller checks current service permission inside its wrapper callback", async () => {
   const prepare = section(worker, "function preparePortForPinnedStart(", "function spawnDetachedStart(");
-  const caller = section(worker, '    if (!homePolicy.authorizeMutation("runtime")) return false;\n    if (preparePort(', "    const ready = await waitForGhost(");
+  // #7771: the service stop now runs right before the synchronous preparation, so its outcome can
+  // abort; the service permission is still read immediately before it.
+  const caller = section(worker, '    if (!homePolicy.authorizeMutation("runtime")) return false;\n    // #7771', "    const ready = await waitForGhost(");
   for (const changed of ["same", "absent", "unknown"] as const) {
     let reads = 0, wrappers = 0, cleanup = 0;
-    const homePolicy = createUpdateServiceHomePolicy(() => ({ kind: ++reads < 3 ? "same" : changed }), () => {});
+    const homePolicy = createUpdateServiceHomePolicy(() => ({ kind: ++reads < 2 ? "same" : changed }), () => {});
     const result = await execute(prepare + "const preparePort = preparePortForPinnedStart;" + caller, {
       homePolicy, reclaimGate: () => homePolicy.authorizeMutation("runtime"), job: {}, port: 19001,
       listPids: () => [], aliveFn: () => false, verifyOcx: () => null, serviceInstalled: true,
@@ -208,7 +210,7 @@ for (const caller of callers) for (const outcome of ["vetoed", "refused", true] 
       observeSupervision: () => false, planUpdateRuntimeHandling,
       postInstallPlan: { mayStopRuntime: true, mayRestoreService: true }, stopAttempted: true,
       authorityLauncher: "old", postUpdateLauncher: "new", postUpdateLauncherUsable: true,
-      existsSync: () => true, launcherStartHint: () => "fixture start", bakePort: 19001,
+      existsSync: () => true, launcherStartHint: () => "fixture start", bakePort: 19001, bakeHostname: "127.0.0.1",
       mutation: { reacquire: acquire, release() {}, controlEnvironment: () => ({}) },
       reacquireUpdateLease: acquire, releaseUpdateLease() {}, mutationChildEnvironment: () => ({}),
       process: { env: {}, execPath: "fixture-runtime", exit: (code: number) => { throw code; } },
@@ -241,7 +243,7 @@ for (const caller of callers) for (const outcome of ["vetoed", "refused", true] 
 test("production Node full stop refuses lost service permission before Windows wrapper cleanup", async () => {
   const stop = section(node, "    const stopNeeded =", "    const replacementOwnership =");
   const childStop = section(readFileSync(repoPath("src/service/orchestration.ts"), "utf8"),
-    "export function stopServiceIfInstalledDetailed()", "/** Delete install-state files").replace("export ", "");
+    "export async function stopServiceIfInstalledReport(", "/** Delete install-state files").replaceAll("export ", "");
   const guard = section(readFileSync(repoPath("src/service/guards.ts"), "utf8"),
     "export function assertServiceEnvironmentMatchesInstall(", "/**\n * Refuse a management").replace("export ", "");
   for (const [captured, changed] of [[true, "same"], [true, "absent"], [true, "unknown"], [false, "absent"]] as const) {
@@ -252,17 +254,21 @@ test("production Node full stop refuses lost service permission before Windows w
     home = { kind: changed };
     const deps = {
       homePolicy, serviceWasInstalled: captured, hasRuntimeState: !captured, hasPendingTeardown: false,
+      dashboardStopToken: null,
       runtimePlan: { mayStopRuntime: true }, readOwnership: () => ({ ownership: null, ownershipUnknown: false }),
       observeSupervision: () => false, planUpdateRuntimeHandling, stopAttempted: false,
       releaseUpdateLease() {}, console: { log() {}, warn: (line: string) => warnings.push(line), error() {} },
       process: { platform: "win32", execPath: "fixture", exit: (code: number) => { exits.push(code); throw code; } },
-      launcher: "fixture", mutationChildEnvironment: () => ({}),
+      launcher: "fixture", mutationChildEnvironment: () => ({ OCX_OWNERSHIP_MUTATION_LEASE_TOKEN: "fixture-lease" }),
       resolveServiceState: () => ({ kind: changed === "same" ? "state" : "none", state: {} }),
       currentCodexHome: () => "", serviceCodexHomeMatchesInstall: () => true,
       currentOpenCodexHome: () => "", servicePathMatchesInstall: () => true,
-      probeWindowsSchedulerTask: () => ({ status: "absent" }), statusWinswRaw: () => "nonexistent",
-      killWindowsServiceWrapperProcesses: () => { wrappers++; }, classifyWindowsServiceStop: () => "absent",
-      spawnSync: () => {
+      // #7771: Part A of the checked stop is the Windows wrapper cleanup now; it is called
+      // synchronously at the first await, so a lost permission must refuse before it.
+      runWindowsServiceStopPartA: async () => { wrappers++; return { outcome: "absent" }; },
+      serviceStopOutcomeFromWindows: () => "absent",
+      spawnSync: (_command: string, _args: string[], options: { env: NodeJS.ProcessEnv }) => {
+        expect(options.env).toMatchObject({ OCX_OWNERSHIP_MUTATION_LEASE_TOKEN: "fixture-lease", OCX_WINDOWS_UPDATE_STOP: "1" });
         stops++;
         const js = new Bun.Transpiler({ loader: "ts" }).transformSync(guard + childStop);
         updateSourceFunction("deps", `with (deps) { ${js}; return stopServiceIfInstalledDetailed(); }`)(deps);

@@ -16,12 +16,11 @@ import { OCX_ELEVATED_STAGING_UNREADABLE, runWindowsElevatedScheduledTaskRegistr
 import { defaultWinswEntry, installWinswService, statusWinswRaw, uninstallWinswService, WINSW_SERVICE_ID, type WinswStatus } from "../lib/winsw";
 import { forgetEphemeralSecretDir, forgetEphemeralSecretPath, hardenElevatedStageDir, hardenElevatedStagePath, hardenSecretDir } from "../lib/windows-secret-acl";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
-import { killWindowsSchedulerWrappers } from "../lib/windows-service-wrappers";
 import { isTestHomeGuardArmed } from "../lib/test-home-guard";
 import { writeServiceApiTokenFile } from "./guards";
-import type { ServiceStopOutcome } from "./orchestration";
-import { TASK, windowsLauncherVbsPath, windowsTaskXmlPath, serviceStatePath, writeServiceInstallState, serviceSourceDir, cliEntry } from "./state";
+import { TASK, preferredWindowsLauncherExtension, preferredWindowsLauncherPath, windowsLauncherPaths, windowsTaskXmlPath, serviceStatePath, writeServiceInstallState, serviceSourceDir, cliEntry } from "./state";
 import { decodeSchtasksOutput, querySchtasks, schtasks, type WindowsSchedulerTaskProbe, schtasksErrorDetail, probeWindowsSchedulerTask, rollbackWindowsSchedulerTaskOwnedByAttempt } from "./windows-scheduler";
+import { buildWindowsLauncherJscript, type WindowsLauncherExtension } from "./windows-scheduler-launcher";
 import { buildWindowsServiceScript, buildWindowsSchtasksCreateArgs, buildWindowsSchtasksCreateArgsForXml, buildWindowsLauncherVbs, resolvedWindowsTaskSid, buildWindowsTaskXmlDocument, windowsTaskRegistrationOwnedByAttempt, windowsTaskRegistrationHealthy } from "./windows-taskxml";
 
 /** The `--port <n>` baked into the Task Scheduler wrapper. Windows scheduler backend. */
@@ -63,11 +62,14 @@ export function winswListenPort(deps: { readXml?: () => string } = {}): number |
  * over, since before #2107 these files had no hardening at all and a failure here would
  * regress a user who has no credential to protect.
  */
-export function writeServiceDefinitionFile(path: string, content: string, encoding: "utf8" | "utf16le"): void {
-  writeFileSync(path, content, { encoding, mode: 0o600 });
+/** Bytes are written as they are: a restored snapshot must not be re-encoded through `encoding`. */
+export function writeServiceDefinitionFile(path: string, content: string | Buffer, encoding: "utf8" | "utf16le"): void {
+  if (typeof content === "string") writeFileSync(path, content, { encoding, mode: 0o600 });
+  else writeFileSync(path, content, { mode: 0o600 });
   try { chmodSync(path, 0o600); } catch { /* superseded by the Windows ACL below */ }
   if (process.platform === "win32") {
-    hardenSecretPath(path, { required: definitionCarriesCredential(content) });
+    const text = typeof content === "string" ? content : content.toString(encoding);
+    hardenSecretPath(path, { required: definitionCarriesCredential(text) });
   }
 }
 
@@ -110,19 +112,53 @@ function writeServiceAssetWithRetry(path: string, content: string, encoding: "ut
  * Rewrite on-disk scheduler assets (script/VBS/XML) without itself registering the task.
  * Fresh install creates it afterwards; repair does so only when the live definition is stale.
  */
-export function writeWindowsSchedulerAssets(runtime: DurableBunRuntime = durableBunRuntime()): void {
+export function writeWindowsSchedulerAssets(runtime: DurableBunRuntime = durableBunRuntime(), extension = preferredWindowsLauncherExtension()): void {
   if (!existsSync(getConfigDir())) mkdirSync(getConfigDir(), { recursive: true });
   writeServiceApiTokenFile();
   const script = windowsServiceScriptPath();
   writeServiceAssetWithRetry(script, buildWindowsServiceScript(cliEntry(runtime)), "utf8");
   // UTF-16LE + BOM: a BOM-less UTF-8 VBS mis-decodes non-ASCII (e.g. Korean) profile
   // paths on some WSH/codepage combinations — same contract as the task XML below.
-  writeServiceAssetWithRetry(windowsLauncherVbsPath(), `\uFEFF${buildWindowsLauncherVbs(script)}`, "utf16le");
+  const launcher = preferredWindowsLauncherPath(extension);
+  const contents = launcher.endsWith(".js") ? buildWindowsLauncherJscript(script) : buildWindowsLauncherVbs(script);
+  writeServiceAssetWithRetry(launcher, `\uFEFF${contents}`, "utf16le");
   writeServiceAssetWithRetry(
     windowsTaskXmlPath(),
-    buildWindowsTaskXmlDocument(script, windowsLauncherVbsPath()),
+    buildWindowsTaskXmlDocument(script, launcher),
     "utf16le",
   );
+}
+
+/**
+ * The on-disk scheduler assets as they are now, so a failed rewrite can put back what the
+ * registered task already runs. The returned restore rewrites only assets whose bytes changed
+ * (one that failed to write is still intact) and removes one that did not exist before.
+ */
+export function snapshotWindowsSchedulerAssets(): () => void {
+  const assets = [
+    { path: windowsServiceScriptPath(), encoding: "utf8" as const },
+    ...windowsLauncherPaths().map(path => ({ path, encoding: "utf16le" as const })),
+    { path: windowsTaskXmlPath(), encoding: "utf16le" as const },
+  ].map(asset => {
+    try { return { ...asset, bytes: readFileSync(asset.path) as Buffer | null }; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ...asset, bytes: null };
+      throw error;
+    }
+  });
+  return () => {
+    for (const asset of assets) {
+      let current: Buffer | null;
+      try { current = readFileSync(asset.path); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        current = null;
+      }
+      if (asset.bytes === null) { if (current !== null) unlinkSync(asset.path); continue; }
+      if (current !== null && current.equals(asset.bytes)) continue;
+      writeServiceDefinitionFile(asset.path, asset.bytes, asset.encoding);
+    }
+  };
 }
 
 const WINDOWS_SCHEDULER_STAGE_PREFIX = "opencodex-service-stage-";
@@ -130,6 +166,7 @@ const WINDOWS_SCHEDULER_STAGE_PREFIX = "opencodex-service-stage-";
 const ownedWindowsSchedulerStages = new Set<string>();
 
 export interface WindowsSchedulerRegistrationStageDeps {
+  launcherExtension?: WindowsLauncherExtension;
   createStageDir?: () => string;
   hardenDir?: (path: string) => void;
   writeXml?: (path: string, contents: string) => void;
@@ -327,23 +364,29 @@ export function describeElevatedRegistrationFailure(
  * told only that a temp directory could not be removed would have no idea the task was
  * never registered.
  */
-async function runStagedElevatedSchedulerRegistration(
+export async function runStagedElevatedSchedulerRegistration(
   taskName: string,
   xml: string,
   replace: boolean,
   expectedExistingXml: string | undefined,
   failureLabel: string,
+  deps: {
+    stage?: typeof stageElevatedSchedulerRegistration;
+    register?: typeof runWindowsElevatedScheduledTaskRegistration;
+  } = {},
 ): Promise<void> {
-  const staged = stageElevatedSchedulerRegistration(xml, expectedExistingXml);
+  const staged = (deps.stage ?? stageElevatedSchedulerRegistration)(xml, expectedExistingXml);
+  let registrationSucceeded = false;
   let failure: unknown;
   try {
-    const exitCode = await runWindowsElevatedScheduledTaskRegistration(
+    const exitCode = await (deps.register ?? runWindowsElevatedScheduledTaskRegistration)(
       taskName,
       staged.xml,
       replace,
       staged.expectedExisting,
     );
-    if (exitCode !== 0) {
+    registrationSucceeded = exitCode === 0;
+    if (!registrationSucceeded) {
       failure = new Error(describeElevatedRegistrationFailure(failureLabel, exitCode, dirname(staged.xml.path)));
     }
   } catch (error) {
@@ -352,15 +395,20 @@ async function runStagedElevatedSchedulerRegistration(
   try {
     staged.cleanup();
   } catch (cleanupError) {
-    if (failure) {
+    if (!registrationSucceeded) {
       throw new AggregateError(
         [failure, cleanupError],
         "Elevated Task Scheduler registration failed and its staging could not be cleaned up.",
       );
     }
-    throw cleanupError;
+    const detail = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+    throw new Error(
+      `Elevated registration succeeded, but staging cleanup failed: ${detail}. `
+      + `Task Scheduler task ${taskName} may still be registered. Check 'ocx service status' before retrying.`,
+      { cause: cleanupError },
+    );
   }
-  if (failure) throw failure;
+  if (!registrationSucceeded) throw failure;
 }
 
 export function stageWindowsSchedulerRegistrationXml(
@@ -393,7 +441,7 @@ export function stageWindowsSchedulerRegistrationXml(
       xmlPath,
       buildWindowsTaskXmlDocument(
         windowsServiceScriptPath(),
-        windowsLauncherVbsPath(),
+        preferredWindowsLauncherPath(deps.launcherExtension),
         attemptNonce,
         resolvedWindowsTaskSid(),
       ),
@@ -433,7 +481,9 @@ export function removeWindowsSchedulerRegistrationStage(xmlPath: string): void {
 }
 
 export interface FreshWindowsSchedulerRegistrationDeps {
-  create?: (args: string[]) => void;
+  launcherExtension?: WindowsLauncherExtension;
+  allowUac?: boolean;
+  create?: (args: string[], options: { freshRegistration: boolean }) => void;
   elevate?: (
     taskName: string,
     xml: string,
@@ -443,7 +493,7 @@ export interface FreshWindowsSchedulerRegistrationDeps {
   probe?: () => WindowsSchedulerTaskProbe;
   queryXml?: () => string;
   readExistingXml?: () => string;
-  rollback?: () => Promise<string | null>;
+  rollback?: typeof rollbackWindowsSchedulerTaskOwnedByAttempt;
 }
 
 export async function registerFreshWindowsSchedulerTask(
@@ -453,6 +503,7 @@ export async function registerFreshWindowsSchedulerTask(
   expectedExistingXml?: string,
 ): Promise<void> {
   const replace = expectedExistingXml !== undefined;
+  const allowUac = deps.allowUac === true;
   const readExistingXml = deps.readExistingXml ?? statusWindowsXml;
   const assertReplacementPrecondition = (): void => {
     if (!replace) return;
@@ -475,14 +526,15 @@ export async function registerFreshWindowsSchedulerTask(
   // cross the UAC boundary. The elevated fallback receives these immutable bytes,
   // never the caller-writable staging pathname.
   const expectedXml = decodeSchtasksOutput(readFileSync(xmlPath));
+  const launcher = preferredWindowsLauncherPath(deps.launcherExtension);
   if (
-    !windowsTaskRegistrationHealthy(expectedXml)
+    !windowsTaskRegistrationHealthy(expectedXml, undefined, launcher)
     || !windowsTaskRegistrationOwnedByAttempt(expectedXml, attemptNonce)
   ) {
     throw new Error("The staged Task Scheduler registration failed OpenCodex ownership or shape validation.");
   }
   try {
-    (deps.create ?? schtasks)(args);
+    (deps.create ?? schtasks)(args, { freshRegistration: !replace });
   } catch (error) {
     if (
       !(error instanceof WindowsSchtasksError)
@@ -490,6 +542,13 @@ export async function registerFreshWindowsSchedulerTask(
       || error.reason !== "access-denied"
     ) {
       throw error;
+    }
+    if (!allowUac) {
+      throw new Error(
+        "Windows denied access to create the Task Scheduler task. "
+        + "With an operator present, run 'ocx service install --scheduler --allow-uac' to approve the UAC prompt, "
+        + "or run 'ocx service install --scheduler' from an already elevated terminal.",
+      );
     }
     // Register from the captured XML string inside the elevated process. Another
     // same-user process can mutate its own temp files, so the captured bytes are staged
@@ -512,7 +571,7 @@ export async function registerFreshWindowsSchedulerTask(
     await elevate(TASK, expectedXml, replace, expectedExistingXml);
   }
 
-  const rollbackTask = deps.rollback ?? (() => rollbackWindowsSchedulerTaskOwnedByAttempt(attemptNonce, TASK));
+  const rollbackTask = () => (deps.rollback ?? rollbackWindowsSchedulerTaskOwnedByAttempt)(attemptNonce, TASK, { allowUac });
   const probe = (deps.probe ?? (() => probeWindowsSchedulerTask(TASK)))();
   if (probe.status === "absent") {
     throw new Error("Task Scheduler reported success, but the new registration is absent; no service cleanup was started.");
@@ -541,7 +600,7 @@ export async function registerFreshWindowsSchedulerTask(
     );
   }
   if (
-    !windowsTaskRegistrationHealthy(registeredXml)
+    !windowsTaskRegistrationHealthy(registeredXml, undefined, launcher)
     || !windowsTaskRegistrationOwnedByAttempt(registeredXml, attemptNonce)
   ) {
     const rollback = await rollbackTask();
@@ -645,10 +704,11 @@ export function commitWindowsInstall(runtime: DurableBunRuntime, deps: WindowsSe
 export async function reregisterWindowsSchedulerTask(
   attemptNonce: string,
   expectedExistingXml: string,
+  launcherExtension = preferredWindowsLauncherExtension(),
 ): Promise<void> {
-  const stagedXml = stageWindowsSchedulerRegistrationXml(attemptNonce);
+  const stagedXml = stageWindowsSchedulerRegistrationXml(attemptNonce, { launcherExtension });
   try {
-    await registerFreshWindowsSchedulerTask(stagedXml, attemptNonce, {}, expectedExistingXml);
+    await registerFreshWindowsSchedulerTask(stagedXml, attemptNonce, { allowUac: true, launcherExtension }, expectedExistingXml);
   } finally {
     removeWindowsSchedulerRegistrationStage(stagedXml);
   }
@@ -851,41 +911,9 @@ export function stopWindows(beforeMutation?: () => void): void {
   }
 }
 
-/**
- * `stopWindows` for callers that need to know whether it worked.
- *
- * The void form swallows a non-benign `/end` failure, which is right for best-effort
- * teardown and wrong for deciding whether an update may replace files: a scheduler that
- * refused to stop can respawn the proxy on top of a half-written install (#3008).
- */
-export function stopWindowsChecked(): boolean {
-  try {
-    schtasks(["/end", "/tn", TASK]);
-    return true;
-  } catch (error) {
-    return isWindowsSchedulerEndBenign(error);
-  }
-}
-
 export function statusWindows(): string { try { return schtasks(["/query", "/tn", TASK]); } catch { return ""; } }
 
 export function statusWindowsXml(): string { try { return schtasks(["/query", "/tn", TASK, "/xml"]); } catch { return ""; } }
-
-/**
- * Best-effort termination of surviving Windows scheduler launcher/wrapper processes.
- * `schtasks /end` ends the task instance but often leaves wscript/cmd running the
- * `:loop` batch, which brings the proxy back during a stop or restart.
- *
- * The matching rule — canonical paths of THIS installation, as complete
- * command-line tokens — lives in lib/windows-service-wrappers so the update job
- * cannot drift away from it again.
- */
-export function killWindowsServiceWrapperProcesses(): void {
-  killWindowsSchedulerWrappers({
-    scriptPath: windowsServiceScriptPath(),
-    launcherPath: windowsLauncherVbsPath(),
-  });
-}
 
 export function uninstallWindows(): void {
   const probe = probeWindowsSchedulerTask(TASK);
@@ -906,25 +934,6 @@ export function uninstallWindows(): void {
     throw new Error(`Task Scheduler task ${TASK} presence could not be verified — refusing to remove service assets.`);
   }
   if (existsSync(windowsServiceScriptPath())) unlinkSync(windowsServiceScriptPath());
-  if (existsSync(windowsLauncherVbsPath())) unlinkSync(windowsLauncherVbsPath());
+  for (const path of windowsLauncherPaths()) if (existsSync(path)) unlinkSync(path);
   if (existsSync(windowsTaskXmlPath())) unlinkSync(windowsTaskXmlPath());
-}
-
-/**
- * Collapse the Windows backend observations into one outcome.
- *
- * Extracted so the precedence is testable by calling it. The rule that matters: a readable
- * failure outranks an unreadable state, and an unreadable state outranks success — a
- * scheduler we cannot see may still respawn the proxy.
- */
-export function classifyWindowsServiceStop(o: {
-  stopped: boolean;
-  failed: boolean;
-  schedulerStopped: boolean;
-  stateUnknown: boolean;
-}): ServiceStopOutcome {
-  if (o.failed) return "failed";
-  if (o.stateUnknown) return "state-unknown";
-  if (o.stopped) return o.schedulerStopped ? "stopped-respawnable" : "stopped";
-  return "absent";
 }

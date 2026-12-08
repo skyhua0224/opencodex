@@ -30,8 +30,12 @@ so every pull request scans exactly once and the coverage does not depend on an 
 list. The aggregate derives the same expectation from its `scoped` result.
 
 The macOS suite has four duration-weighted shards (`macos N/4`, `TEST_SHARD=N/4`), each capped
-at 20 minutes. With the control and widget/bundle job, `lane=all` requests at least six macOS jobs
-for five runner slots; a `ci.yml` change also selects the setup-action macOS leg.
+at 20 minutes. With the widget/bundle job, `lane=all` requests at least five macOS jobs for five
+runner slots; a `ci.yml` change also selects the setup-action macOS leg. The unsharded `macos
+control` runs only on a `lane=macos-control` dispatch: on `lane=all` it repeated the suite the
+four shards had already passed on the same commit, on one worker, for 50 to 60 minutes, and
+every release waited for it. Release evidence (`.github/scripts/release-evidence.cjs`) therefore
+does not require it.
 Widget/bundle waits for `gates`, so the requests need not overlap and a queue is possible rather
 than guaranteed. The fourth shard adds setup overhead while dividing the same suite.
 
@@ -70,6 +74,15 @@ release that requires Windows proof still dispatches it for the exact publish SH
 Test sandboxes keep the runner's `LOCALAPPDATA`, so Windows PowerShell 5.1 children reuse the
 image's warm module-analysis cache. Replacing it with a freshly built seed made every child
 re-analyze modules and timed out seven shards on the first run of #6670.
+Local `scripts/test.ts` runs default to CI parity and the committed durations. Without a caller
+`--parallel`, `defaultTestParallelism` uses half of the logical CPUs, capped at 12 and at one
+worker per 4 GiB of memory, with a minimum of four. CI retains four workers. Without a caller `--timeout`, each local test gets the 60-second
+timeout every CI lane passes, instead of Bun's 5 seconds. Without a caller `--timings`,
+`writeDefaultTestTimings` writes the platform's durations table as a Bun timings file in a
+temporary directory that the run removes, so `--parallel` starts the slowest files first and
+`--shard` balances by time. A test file without a row weighs the table's median, as in the CI
+shard balancer, instead of starting last. `tests/ci-workflows/test-runner.test.ts` pins these defaults.
+
 `scripts/test.ts` pins the default `BUN_RUNTIME_TRANSPILER_CACHE_PATH` beneath its exclusively
 created test root, in a `bun-transpiler-cache` directory (mode 0700 on POSIX). Cached JavaScript is
 executable input, so the runner never adopts, repairs, migrates or deletes the old fixed host-TEMP

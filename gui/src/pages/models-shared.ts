@@ -2,6 +2,7 @@ import type { TFn, TKey } from "../i18n/shared";
 import type { ProviderDiscoverySummary } from "../models-groups";
 import { modelVisible, type ProviderModelMap } from "../model-visibility";
 import { formatNamespacedModelId } from "../provider-icons";
+import type { SubagentSurfaceMode } from "../subagent-surface";
 import type { ShadowCallSourceOption } from "./shadow-call-source";
 
 export type StorageLike = Pick<Storage, "getItem" | "setItem">;
@@ -26,6 +27,18 @@ export function discoveryFailureLabel(
   }
 }
 
+/** Effective per-1M-token price of a row and where it came from; absent on the row means unknown. */
+export interface ModelRowPrice {
+  source: "manual" | "official" | "models-dev" | "openrouter";
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  fetchedAt?: string;
+  multiplier?: number;
+  apiEquivalent?: true;
+}
+
 export interface ModelRow {
   provider: string;
   id: string;
@@ -39,6 +52,7 @@ export interface ModelRow {
   displayNameOverride?: string;
   displayNameSource?: "operator" | "provider" | "fallback";
   manualPricing?: boolean;
+  price?: ModelRowPrice;
   /**
    * Listed but currently unable to serve, because every usable target is quota-exhausted
    * (#1711). Distinct from `disabled`, which is the operator's own choice, and from visibility:
@@ -156,10 +170,38 @@ export interface V2Status {
   enabled: boolean;
   agentsMaxThreadsConflict: boolean;
   maxConcurrentThreadsPerSession?: number | null;
-  multiAgentMode?: "v1" | "default" | "v2";
+  multiAgentMode?: SubagentSurfaceMode;
   keepNativeChatGptOnV1?: boolean;
   /** Response-only; absent on a runtime older than the v1-default advisory. */
   multiAgentSurfaceAdvisory?: unknown;
+  /** Response-only; absent on a runtime older than the 'v2-plaintext' mode. */
+  supportsPlaintextV2Mode?: boolean;
+  /**
+   * Response-only: the plaintext-delivery SETTING is on (the mode, or the legacy
+   * experimental flag). It does not prove any particular message left in plaintext —
+   * a request the compiler cannot safely rewrite is still sent unchanged.
+   */
+  plaintextAgentMessagesEnabled?: boolean;
+}
+
+/**
+ * Narrow a /api/v2 response into renderable state. Absent or unrecognised fields fall
+ * back to the pre-'v2-plaintext' shape, so an older runtime cannot produce a phantom
+ * option and a malformed mode cannot stick.
+ */
+export function normalizeV2Status(data: V2Status): V2Status {
+  return {
+    enabled: data.enabled,
+    agentsMaxThreadsConflict: data.agentsMaxThreadsConflict === true,
+    maxConcurrentThreadsPerSession: typeof data.maxConcurrentThreadsPerSession === "number" ? data.maxConcurrentThreadsPerSession : null,
+    multiAgentMode: data.multiAgentMode === "v1" || data.multiAgentMode === "v2" || data.multiAgentMode === "v2-plaintext"
+      ? data.multiAgentMode
+      : "default",
+    keepNativeChatGptOnV1: data.keepNativeChatGptOnV1 === true,
+    multiAgentSurfaceAdvisory: data.multiAgentSurfaceAdvisory,
+    supportsPlaintextV2Mode: data.supportsPlaintextV2Mode === true,
+    plaintextAgentMessagesEnabled: data.plaintextAgentMessagesEnabled === true,
+  };
 }
 
 export interface ShadowCallData {
@@ -169,6 +211,8 @@ export interface ShadowCallData {
   sourceModels?: string[];
   /** Runtime-owned source inventory; older runtimes omit it. */
   sourceModelOptions?: ShadowCallSourceOption[];
+  /** Provider id → helper model for helper calls that follow their chat (#9096); `null` clears it on save. */
+  followConversation?: Record<string, string> | null;
 }
 
 /**
@@ -183,6 +227,7 @@ export interface ShadowCallData {
 export function shadowCallSaveErrorKey(code: unknown): TKey {
   if (code === "shadow_call_target_invalid") return "models.shadowCallTargetInvalid";
   if (code === "shadow_call_source_invalid") return "models.shadowCallSourceInvalid";
+  if (code === "shadow_call_follow_invalid") return "models.shadowCallFollowInvalid";
   return "models.shadowCallSaveFailed";
 }
 

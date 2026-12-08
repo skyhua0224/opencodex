@@ -67,7 +67,7 @@ bağlanmış olarak Claude Code'u başlatır:
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | Otomatik bağlam sıkıştırma eşiği (varsayılan `829800`); yalnızca otomatik bağlam etkinleştirildiğinde enjekte edilir |
 | `ANTHROPIC_MODEL` | `claudeCode.model` (isteğe bağlı) |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel` (isteğe bağlı; eski `ANTHROPIC_SMALL_FAST_MODEL` da geçerlidir) |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`; abonelikle başlatmada ayarlanmamışsa yerel `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` / `claude-fable-5-1[1m]` |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`. Abonelikle yerel başlatmada `nativePassthrough` açık ve bağlam hesaplama modu 1M (varsayılan) ise otomatik işaretleme koşullarını karşılayan ayarlanmamış yuvalara yerel `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` atanır. Fable için Claude Code 2.1.290 veya üzeri sürümlerde `claude-fable-5-2[1m]`, sürüm daha eski ya da bilinmiyorsa `claude-fable-5-1[1m]` kullanılır. `claudeCode.contextAccounting` değeri `200k` olduğunda otomatik `[1m]` işaretlemesi devre dışı kalır ve ayarlanmamış yuvalar boş kalır. Panodaki elle başlatma bloğu, yalnızca Fable yuvası ayarlanmışsa Fable değişkenini dışa aktarır. Yuva boşsa Fable modelini, bloğun yapıştırıldığı kabuktaki Claude Code seçer. |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | OpenCodex'in yönlendirilmiş bir takma ada ayarladığı katman yuvasının `/model` etiketi (örneğin `ocx-claude-native--gpt-6.1-sol` → `gpt-6.1-sol (native)`). Aynı çift launchd sistem ortamına ve kabuk kancasına da yazılır. Model kimliği takma ad olarak kalır. Kendi ayarladığınız yuva veya etiket değiştirilmez |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | `alwaysEnableEffort` açık olduğunda `1` (koşullu) |
 | `ENABLE_TOOL_SEARCH` | `claudeCode.toolSearch` ayarlandığında (koşullu; varsayılan olarak eklenmez, Claude Code'un kendi varsayılanı geçerlidir) |
@@ -86,6 +86,19 @@ kimlik bilgilerini yok sayar. Kabuğunuzda dışa aktardığınız bir değer, h
 kimlik doğrulama modunda her zaman geçerlidir. Bir API anahtarını kasıtlı olarak
 kullanmak için, onu bir proje dosyasında bırakmak yerine dışa aktarın (`export
 ANTHROPIC_API_KEY=...`).
+
+Aynı kural, bir proje dotenv dosyasının getirdiği diğer tüm değişkenler için de
+geçerlidir; örneğin projenin kendi araçları için tutulan bir `PORT` veya veritabanı
+URL'si. Doğrudan başlatılan Claude Code hiçbir zaman proje dotenv dosyası yüklemez;
+bu yüzden `ocx claude` bu değerleri hem yönlendirilen hem de yerel oturumun dışında
+tutar. OpenCodex kendi yapılandırma enterpolasyonu için bunları okumaya devam
+edebilir. Ajan oturumunun görmesi gereken bir değişkeni kabuğunuzda dışa aktarın. Projeye özel Claude Code ayarları için
+projenin `.claude/settings.json` dosyasındaki `env` bloğunu kullanın; Claude Code
+bunu kendisi uygular.
+Bu filtreleme, yayımlanan `ocx` başlatıcısının Bun çalışma zamanına verdiği değişken
+adı listesine dayanır. Doğrudan `bun src/cli/index.ts` ile başlatma veya listelenemeyecek
+kadar büyük bir ortam (Windows'ta 32.767 karakterlik ortam bloğu sınırına yakın) proje
+dotenv değerlerini yerinde bırakır; `OCX_*` adları hiçbir zaman filtrelenmez.
 
 ### Claude yönlendirmesi kapalıyken yerel geri dönüş
 
@@ -190,7 +203,7 @@ unknown, ayarların hâlâ opencodex vekiline işaret edip etmediğinin belirlen
 
 ### Picker modu: first-party Code sekmesinde opencodex modelleri
 
-Picker modu first-party modunun bir parçasıdır. macOS ve Windows'ta first-party seçildiğinde varsayılan olarak
+Picker modu first-party modunun bir parçasıdır. macOS, Windows ve Linux'ta first-party seçildiğinde varsayılan olarak
 açıktır; `claudeCode.intercept.picker: false` ayarlanırsa kapalı kalır. First-party Desktop'ın Code
 sekmesindeki model seçiciyi değiştirerek kullanılabilir opencodex modellerini adlarıyla listeler.
 İlk etkinleştirmede macOS, giriş anahtar zincirinde, Windows ise geçerli kullanıcının kök deposunda yerel bir sertifika yetkilisine güvenmenizi isteyebilir.
@@ -205,9 +218,8 @@ güven eksik, iptal edilmiş veya bilinmiyorsa picker beklemede kalır. Güven v
 Eski bir kimlikten bir defalık geçişte önceki güveni kaldırmak için onay gerekebilir. Temizlik tamamlanana
 kadar picker kullanılamaz ve uygulanmış profil şifre çözmeyen bir aktarma kullanır. macOS ayrıca anahtar
 zincirinin kilidini açmanızı veya uygulamanın kimlik bilgilerine erişimini onaylamanızı isteyebilir;
-bu istemler yeniden başlatma veya güncelleme sonrasında da çıkabilir. Windows'ta açık `on` veya `trust` kök ekleme onayını gösterebilir. Linux'ta picker desteklenmez:
-picker CA, kimlik bilgisi deposu veya proxy işlemleri başlatılmaz. Ana Claude yakalama işlevi kullanılabilir;
-yerel CA dosyaları için sahiplik, sembolik bağlantı, dosya izinleri ve Windows ACL denetimleri uygulanır.
+bu istemler yeniden başlatma veya güncelleme sonrasında da çıkabilir. Windows'ta açık `on` veya `trust` kök ekleme onayını gösterebilir.
+Linux'ta picker açıkça etkinleştirildiğinde, `certutil` kısıtlı picker CA'sını kullanıcının NSS veritabanına güvenilen bir CA olarak ekler.
 
 Picker modu açıkken Claude Desktop ağa OpenCodex üzerinden çıkar. OpenCodex durursa Desktop, tamamen yeniden
 başlatılana veya picker modu kapatılana kadar çevrimdışı kalır. Durumu `ocx claude desktop picker status`
@@ -367,8 +379,21 @@ veya `tool_result.tool_use_id` (`a-zA-Z0-9_-` dışında karakter içeren ya da 
 bir kimlikle yeniden yazılır. Uygun kimlikler değiştirilmeden gönderilir, boş bir kimliğe yerel olarak
 400 döner.
 
-`claudeCode.nativePassthrough: false` ile devre dışı bırakın;
-`claudeCode.anthropicBaseUrl` ile başka bir yeri işaret edin.
+`claudeCode.nativePassthrough: false`, `ocx claude config set --native-passthrough off` veya
+panodaki Providers → Anthropic Claude → Accounts bölümünde Claude hesap havuzunun altında bulunan
+**Yerel Claude geçişi** anahtarıyla devre dışı bırakın;
+`claudeCode.anthropicBaseUrl` ile başka bir yeri işaret edin. Claude model seçicisinden ve Claude Desktop'tan gelen takma adlar `modelMap` öncesinde
+çözümlenir. Anahtarı ham model kimliği olan bir `modelMap` girdisi, geçiş açıkken de kapalıyken de
+isteği diğer sağlayıcıdaki hedef modele gönderir. Geçiş kapalıyken eşlemesi olmayan ham bir Claude
+model kimliği yönlendiriciye gider. Yönlendirici önce yönlendirme politikası takma adlarına,
+sonra kombo takma adlarına bakar. Eşleşme yoksa sırasıyla `defaultModel` değeri bu kimlik olan
+etkin bir sağlayıcıya, etkin bir `anthropic` veya `anthropic-*` sağlayıcısına, model listesinde bu
+kimliği içeren bir sağlayıcıya, sağlayıcı tarafındaki model takma adına ve son olarak varsayılan
+sağlayıcıya bakar. Rota bir Anthropic OAuth sağlayıcısıysa isteği OpenCodex'te kayıtlı Anthropic
+hesapları karşılar; kayıtlı ikinci bir hesap 429 durumunda yedeğe geçiş ekler ve proaktif
+[Claude OAuth hesap havuzu](#claude-oauth-hesap-havuzu-deneysel) `anthropicAccountPool.enabled` açık olduğunda uygulanır. Yönlendirme
+bir sonraki istekten itibaren ayarı izler; model yuvalarının ve bağlam pencerelerinin eşleşmesi için
+zaten çalışan Claude Code oturumlarını yeniden başlatın.
 
 ## Uzak hub'a bağlı Claude Desktop
 
@@ -536,7 +561,15 @@ Claude Code, tanımadığı herhangi bir model için 200k token hesabı yapar.
    rotasındaki Claude modelleri için gerçek 1M).
 2. Görüşmenin bu noktada otomatik olarak özetlenmesi için
    `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (varsayılan `829800`, aralık
-   `100000`–`1000000`) enjekte edilir.
+   `100000`–`1000000`) enjekte edilir. Proxy üzerinden başlatılan `ocx claude`,
+   katalogda daha küçük pencereler olduğunda `--settings` ile her model için ayrı
+   eşik ayarlayabilir. Bağımsız değişkenler uzunluk sınırını aşarsa ortam değişkeni kullanılır.
+
+Oluşturulan JSON, Claude Code'un komut satırı ayarları kapsamında uygulanır. Bu kapsam yerel, proje ve kullanıcı ayar dosyalarından daha yüksek, yönetilen ayarlardan daha düşük önceliğe sahiptir. `--settings <file>` veya `--autocompact` verildiğinde JSON oluşturulmaz. Başlatıcı, açıkça verilen `--settings` argümanlarını olduğu gibi iletir ve dosyaları Claude Code işler.
+
+Bu seçeneklerden biri JSON oluşturmayı atladığında başlatıcı, otomatik bağlamın ayarladığı `CLAUDE_CODE_AUTO_COMPACT_WINDOW` değerini korur. Değişkeni açıkça dışa aktarmak da JSON oluşturmayı atlar ve değeri korur. Claude Code, bu değişkenin geçerli bir değerine `--autocompact` seçeneğinden ve kaydedilmiş sıkıştırma ayarlarından daha yüksek öncelik verir. Bir dosyanın sıkıştırma ayarlarını kullanmak için `claudeCode.autoContext` değerini `false` yaparak otomatik eklemeyi kapatın, dışa aktarılmış `CLAUDE_CODE_AUTO_COMPACT_WINDOW` değişkenini kaldırın ve `--settings <file>` seçeneğini verin. [Claude Code'un otomatik sıkıştırma önceliğine](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window) bakın.
+
+Seçenek değerleri ve `--` sonrasındaki argümanlar dahil herhangi bir argüman bir Remote Control komutuyla veya takma adıyla (`remote-control`, `rc`, `bridge`, `remote` ya da `sync`) tam olarak eşleşirse başlatıcı üretilen ayarları atlar ve özgün argümanları ve başlatma ortamını korur.
 
 Üç yapılandırma durumu:
 
@@ -727,8 +760,8 @@ dönüştürür:
 
 | Messages girdisi | Responses çıktısı |
 | --- | --- |
-| Üst düzey `system` | `instructions` (`\n\n` ile birleştirilmiş metin blokları) |
-| `messages[].role: "system"` | Ayrıca `instructions` içine katlanır |
+| Üst düzey `system` | `instructions` (`\n\n` ile birleştirilmiş metin blokları). Codex girişiyle GPT-6.2 Sol ve Astra için önbelleğe alınabilmesi amacıyla ilk `developer` mesajı olarak gönderilir |
+| `messages[].role: "system"` | Özgün konumlarında `developer` mesajlarına çevrilir |
 | Kullanıcı metni / görsel | `input_text` / `input_image` (base64 → veri URL'si) |
 | Asistan metni | `output_text` |
 | Asistan `tool_use` | `function_call` (`input` → JSON dizgeleştirilmiş `arguments`) |

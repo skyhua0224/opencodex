@@ -30,6 +30,81 @@ the load warning name the section. A whole-config write does not degrade: `valid
 save cannot silently drop a refusal. Map keys are validated by the resolver, so one bad key never drops its
 siblings.
 
+### Quota-only Combo execution
+
+For an ordered Combo with `quotaOnlyFallback`, `pickComboTarget` skips only exhausted targets.
+Evidence is a fresh routing quota reading bound to the current credential or a live cooldown
+explicitly marked by a confirmed upstream refusal. Existing cooldown rows without this marker
+retain their normal expiry and are temporary blocks in this mode. The picker stops at the first
+unattempted target blocked for another reason. It follows configured order and bypasses cooldown
+wait, reprobe and last-resort reordering. The quota reading belongs to the destination the target
+resolves to after model redirects. For the canonical Codex pool it is the pool's confirmed usage
+limits. Selection in the Combo loop, a Combo the router collapses to one pick and a pinned tool
+continuation all read this destination quota.
+
+The cooldown evidence is bound to the single key and route used for the send, including its model
+redirects, aliases, adapters, send paths and Vertex project and location. A one-entry key pool
+counts as a single key. The binding is private to the process. Replaced credentials,
+edited routes and reloaded advisory cooldowns are checked again.
+OAuth and key pools keep their native quota evaluation.
+
+After dispatch the Combo consumes bounded upstream failure evidence and trusted local pool
+exhaustion. A generic 429, temporary throttle, request-wide budget refusal and quota-policy
+hard lock carry no exhaustion evidence. A structured account or billing exhaustion code counts on
+HTTP 400, 402, 422, 429 and 5xx responses. A pool answers for its own accounts. The native Codex
+pool needs proof for each usable account. The native Anthropic pool supplies its own exhausted
+verdict, and a credit refusal advances once no Anthropic account remains eligible and none is
+held by a rate pause alone. A generic
+OAuth pool advances once no account other than the refused one is eligible for the model and the
+last refusal of every unavailable sibling proved a spent quota. An Antigravity sibling whose model
+roster omits the model does not count. A key pool advances once every
+enabled key refused with a spent quota or credit. Both verdicts come from the refusal body on the
+adapter send path and last as long as the cooldown of that refusal. A rotation on another send path
+records none, which keeps the Combo on the pool. A committed output ceiling does not cool a quota-only target. Scoped fallback policy, consent, account selection and replay
+safeguards remain in force. Destinations outside recognized subscription channels and configured
+loopback local routes require consent, including custom API providers and redirected destinations.
+Without consent the Combo returns `combo_metered_consent_required`. The current dashboard
+reads provider billing classes from `GET /api/combos` and resolves draft targets through
+`GET /api/combos?fallbackTarget=…`.
+A tool continuation uses its remembered resolved target, including its send paths, per-model adapter
+and the Codex account and account mode it resolves to. It stops with `combo_tool_target_unavailable` when that target cannot be established or used,
+and with `combo_metered_consent_required` when the target still serves but lost paid-call consent. A pinned
+tool continuation waits on its serving target. It records confirmed exhaustion only for a target
+served by a single key of its own provider, a one-entry key pool included, so a redirected target,
+an OAuth account pool or a pool of several keys keeps no target cooldown from it.
+The lane keeps the last Combo turn only, without the IDs of the calls that turn issued, and a turn
+served outside a Combo does not replace it. A continuation of a call from another turn on the same
+lane therefore follows that last Combo turn.
+A request continues a tool loop when it ends with a tool output, after any trailing developer items. A
+request that ends with a user message starts a new turn. Turning `quotaOnlyFallback` off releases
+outstanding continuations to ordinary Combo behavior.
+`preserveFallbackModel` compares resolved model IDs even when the provider differs and returns
+a conflict on mismatch, including for a Combo the router collapses to one pick. A continuation
+compares against the model its lane recorded when that turn completed, even when the target can no longer be
+selected or its selector now resolves elsewhere.
+The lock also covers the model a Combo child settled on.
+A Combo the router collapses to one pick, such as a subagent fallback alias, re-reads the key's
+model scope and paid consent from the live config before its send, and a quota-only one that stops at a paid target without
+consent returns `combo_metered_consent_required`. A quota-only one records its serving lane when it
+completes, so its tool continuation stays on the target that lane remembers or stops like a
+continuation in the Combo loop. A subagent continuation on that lane stops with
+`combo_tool_target_unavailable` once its Combo is deleted or no longer in the request's fallback chain.
+Reconciling the live config keeps such a lane until it expires, so a retry is refused as well.
+A Combo child and a collapsed pick check the key's live model scope against the settled admission
+destination, which includes a wire override only when that override is part of admission, and check
+paid consent once more at the physical HTTP send and before each WebSocket frame or HTTP fallback,
+after preparation and provider pacing. Consent follows the live target, Combo rule and destination
+row as well as the admitted ones, and covers the destination a Combo child settled on. A Combo
+deleted during the wait keeps the strictest rule. A
+configured key removed since admission refuses every send, a native child's included. A
+scope narrowed during those waits returns the model-scope refusal, withdrawn consent returns
+`combo_metered_consent_required`, and a pinned target returns `combo_tool_target_unavailable` when it
+left its Combo, its selector now resolves to another route or its Combo child settled on another provider, model or Codex
+account. Nothing is sent in each case. A quota-only turn whose child settled on another destination
+records that destination for its lane. A quota refusal there is judged against that destination's own
+accounts and fallback policy, and leaves the planned target without a cooldown. A nested
+request, such as a decision call, adds its own checks to its own sends only.
+
 `resolveFallbackPolicy`: a device entry set to `false` for the kind refuses; a device `true` never
 reopens a hop. Otherwise the first route selector with a boolean decides, then the provider the hop
 starts from, then the global switch, then the default (allowed). Route selectors are the public
@@ -49,10 +124,14 @@ owns capture, capability authentication and child propagation.
 
 | Site | Hop point | Reactive status | Proactive |
 |---|---|---|---|
-| Combos, `src/server/responses/core-combo.ts` | top of the dispatch loop, when a later dispatch follows a failure on a different target; and before the first send of a `failover` combo that starts on a later target than its first, for any reason | the failure's status and `Retry-After` | `cooldown` or `quota_exhausted`, 429; otherwise `unavailable`, 503 (`comboTargetSkipTrigger`, `src/combos/resolve.ts`) |
+| Combos, `src/server/responses/core-combo.ts` | top of the dispatch loop, when a later dispatch follows a failure on a different target; and before the first send of a `failover` combo that starts on a later target than its first, for any reason (including a `capabilityPolicy: "union"` member that cannot accept this request's media or hold its input) | the failure's status and `Retry-After` | `cooldown` or `quota_exhausted`, 429; otherwise `unavailable`, 503 (`comboTargetSkipTrigger`, `src/combos/resolve.ts`) |
 | Routing profiles, `src/server/responses/policy-fallback.ts` | before the next ranked candidate runs | the failure's status and `Retry-After` | — |
 | Subagent model fallback, `src/codex/subagent-model-fallback.ts` | `applySubagentModelFallback`, before the spawn's model is rewritten; the caller in `src/server/responses/request-prepare.ts` returns the refusal | — | `unavailable`, 503 |
 | Main-account hard-lock fallback, `src/server/responses/main-hard-lock-routing.ts` | before the body is rewritten; `FallbackRefusedError` carries the refusal to `request-prepare.ts` | — | `hard_lock`, 429 |
+
+In a quota-only combo, a temporary cooldown on the first target ends selection with `503`
+(`combo_unavailable`) before the proactive hop guard or any upstream send. The guard handles
+`quota_exhausted` when selection advances to a later target after confirmed exhaustion.
 
 A refused hop never contacts its refused destination. Hard-lock pre-admission refuses before
 rewriting the body; its first combo dispatch or profile selection can refuse after that rewrite.
@@ -135,10 +214,15 @@ privacy), `tests/responses/responses-combo-fallback-off.test.ts`, `tests/routing
 `tests/server/fallback-routes.test.ts`, `tests/clients/client-home-unreachable.test.ts`, `tests/cli/cli-fallback.test.ts`
 and `gui/tests/fallback-panel.test.tsx`.
 
-Combo target cooldowns persist across restarts: `src/combos/cooldown-store.ts` backs the map in `src/combos/failover.ts` with `<config dir>/combo-cooldowns.json`, storing absolute expiry epochs (expired or corrupt rows dropped on load, loaded rows get fresh revisions). Writes are debounced, re-read the file under the config mutation lock and overlay only keys this process set, keeping the later expiry; expiry checks, sweeps and the probe lift are memory-only drops, and only `clearComboTargetCooldowns` writes deletes (clearing all is a global reset). A busy lock retries with bounded backoff and shutdown flushes with bounded attempts. Coverage: `tests/routing/combo-cooldown-persistence.test.ts`.
+Combo target cooldowns persist across restarts: `src/combos/cooldown-store.ts` backs the map in `src/combos/failover.ts` with `<config dir>/combo-cooldowns.json`, storing absolute expiry epochs (expired or corrupt rows dropped on load, loaded rows get fresh revisions). Writes are debounced, re-read the file under the config mutation lock and overlay only keys this process set, keeping the later expiry; expiry checks, sweeps and the probe lift are memory-only drops, and only `clearComboTargetCooldowns` writes deletes (clearing all is a global reset). A combo-wide clear records its exact null-delimited prefix, removing matching rows from the fresh locked read even when a peer added them after this process loaded. Explicit key and prefix clears exclude old disk rows before dirty values are overlaid, so clearing then re-cooling the same target keeps the new cooldown rather than resurrecting the old hold. Pending clears survive failed writes and are forgotten only after a successful flush. A busy lock retries with bounded backoff and shutdown flushes with bounded attempts. Coverage: `tests/routing/combo-cooldown-persistence.test.ts`.
 
 The opt-in [all-cooled Combo recovery](runtime.md#scoped-provider-quota-for-combo-selection) can reserve saved combo cooldowns in `src/combos/resolve.ts`; only that request bypasses its reserved writes until a successful dispatch conditionally clears its unchanged target, with throwing predicates treated as ineligible during recovery preparation and available siblings preferred without probing cooled targets. Route-level picks and in-flight retry-after-cooldown selections disable reprobes. Recovery does not authorize a fallback hop or bypass the configured fallback policy.
 
 Local combo refusals name target indices and validated provider labels with closed exclusion reasons.
 Configured model strings and combo aliases do not enter the client message; the current contract is
 [Chat client error bodies](data-planes/error-detail.md#client-error-bodies-chat).
+
+A Responses combo advances past a local hosted web-search deadline using a request-scoped
+pick in `src/combos/resolve.ts`. This preserves the primary’s round-robin sticky state
+and leaves target cooldown unchanged. For a committed hosted web-search stream, the combo
+counts a sticky success and clears any matching reprobe cooldown only on successful completion.

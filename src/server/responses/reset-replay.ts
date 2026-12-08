@@ -18,18 +18,71 @@
  * One removal is certain enough to judge on directly: a `previous_response_id` this proxy
  * expanded from its own replay state. The native adapter strips that id from every send, so the
  * wire carries the complete input and no continuation handle (#8453).
+ *
+ * Native passthrough judges BOTH: this inbound body, plus the physical outbound body and adapter
+ * substitution metadata through `createPhysicalReplayGuard`, because a rebuild after the grant
+ * was claimed can reintroduce a hazard the inbound body never had.
  */
 import type { OcxParsedRequest, OcxProviderConfig } from "../../types";
 import { resetReplayPolicyFor } from "../../providers/key-failover";
 import { authorizeResendForRecovery, type AmbiguousResendAllowance, type ResendDecision } from "../../lib/request-resend-gate";
 import type { RequestFailureStage } from "../../lib/request-failure-model";
+import type { AdapterRequest } from "../../adapters/base";
+import { parseOutboundRequestBody } from "./outbound-request-body";
+import {
+  CLIENT_TOOL_CALL_TYPE_SET,
+  CLIENT_REPLAY_OUTPUT_TYPE_SET,
+  TOOL_SEARCH_CALL,
+} from "../../responses/client-tool-items";
+
+type PhysicalReplaySnapshot = { body: BodyInit | null | undefined; hosted: boolean; providerExecuted: boolean };
+export class UnsafePhysicalReplacement extends Error {}
+
+/** Captures the attempt that actually left, and fences any replacement after queued rebuilding. */
+export function createPhysicalReplayGuard(providerExecuted: () => boolean) {
+  let last: PhysicalReplaySnapshot | undefined;
+  // A judgment is a pure function of its snapshot, and the outbound body may be megabytes.
+  let lastSafe: boolean | undefined;
+  let pending = false;
+  const snapshot = (request: AdapterRequest, body: BodyInit | null | undefined): PhysicalReplaySnapshot => ({
+    body, hosted: (request.hostedToolSubstitutions?.length ?? 0) > 0, providerExecuted: providerExecuted(),
+  });
+  const safe = (value: PhysicalReplaySnapshot | undefined): boolean => value !== undefined
+    && !value.hosted && !value.providerExecuted && typeof value.body === "string"
+    && selfContainedResponsesBody(parseOutboundRequestBody(value.body));
+  return {
+    isSelfContained: (request: AdapterRequest) => {
+      if (!(lastSafe ??= safe(last))) return false;
+      const current = snapshot(request, request.body);
+      // The body that physically left was judged above; only fresh substitution flags remain.
+      return current.body === last!.body ? !current.hosted && !current.providerExecuted : safe(current);
+    },
+    authorize: () => { pending = true; },
+    record: (request: AdapterRequest, body: BodyInit | null | undefined, next?: () => void) => {
+      const physical = snapshot(request, body);
+      // The authorization covers this one send, whether it leaves or fails to: a refused rebuild or
+      // an exhausted send budget must not leave the next ordinary send judged as a replacement.
+      try {
+        if (pending && !safe(physical)) throw new UnsafePhysicalReplacement("The rebuilt request cannot be safely replayed");
+        next?.();
+      } finally {
+        pending = false;
+      }
+      last = physical;
+      lastSafe = undefined;
+    },
+  };
+}
 
 /** Input items a client owns end to end: replaying them re-runs nothing but the model. */
 const CLIENT_INPUT_ITEM_TYPES: ReadonlySet<string> = new Set([
   "message", "reasoning", "compaction",
-  "function_call", "function_call_output",
-  "custom_tool_call", "custom_tool_call_output",
-  "tool_search_call",
+  ...CLIENT_TOOL_CALL_TYPE_SET,
+  ...CLIENT_REPLAY_OUTPUT_TYPE_SET,
+  TOOL_SEARCH_CALL,
+  // Codex history records: messages between agents in a multi-agent thread, and the effort a
+  // session switched to. Neither runs anything on the origin (#9185).
+  "agent_message", "configuration_update",
 ]);
 const MESSAGE_ROLES: ReadonlySet<string> = new Set(["user", "assistant", "system", "developer"]);
 /** Bounded traversal: a catalog is operator data, not a reason to walk forever. */
@@ -40,21 +93,38 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+const CLIENT_NAMELESS_TOOL_TYPES: ReadonlySet<string> = new Set([
+  "local_shell",
+  "computer_use",
+  "computer_use_preview",
+]);
+
 /**
  * True when every tool in the catalog is executed by the client. Hosted tools (`web_search`,
- * `mcp`, `code_interpreter`, ...) run on the origin during the turn, so an unknown or hosted
- * type fails the whole catalog rather than being skipped: a tool this proxy does not
- * recognise is a tool it cannot vouch for.
+ * `mcp`, `code_interpreter`, hosted `{type:"shell"}`, ...) run on the origin during the
+ * turn, so an unknown or hosted type fails the whole catalog rather than being skipped: a tool
+ * this proxy does not recognise is a tool it cannot vouch for.
+ *
+ * `local_shell`, `computer_use`, and `computer_use_preview` are nameless declarations whose
+ * response items the client executes. Same-origin replay only repeats the inference. A caller
+ * that will hand the body to another provider passes `namelessClientTools: false`, because a
+ * translated route drops those declarations.
  */
-function clientExecutedTools(tools: unknown, budget: { remaining: number }, depth = 0): boolean {
+function clientExecutedTools(
+  tools: unknown,
+  budget: { remaining: number },
+  depth = 0,
+  namelessClientTools = true,
+): boolean {
   if (!Array.isArray(tools) || depth > MAX_TOOL_DEPTH) return false;
   return tools.every(tool => {
     budget.remaining -= 1;
     if (budget.remaining < 0 || !record(tool)) return false;
     if (tool.type === "function" || tool.type === "custom") return true;
+    if (namelessClientTools && typeof tool.type === "string" && CLIENT_NAMELESS_TOOL_TYPES.has(tool.type)) return true;
     if (tool.type === "tool_search") return tool.execution === "client";
     return tool.type === "namespace" && typeof tool.name === "string"
-      && clientExecutedTools(tool.tools, budget, depth + 1);
+      && clientExecutedTools(tool.tools, budget, depth + 1, namelessClientTools);
   });
 }
 
@@ -64,19 +134,23 @@ function clientExecutedTools(tools: unknown, budget: { remaining: number }, dept
  * tool declarations inside `input` are checked by the same rule as the root catalog, so a
  * hosted tool cannot ride in through `additional_tools` or a `tool_search_output`.
  */
-export function selfContainedResponsesBody(body: unknown): boolean {
+export function selfContainedResponsesBody(
+  body: unknown,
+  options?: { namelessClientTools?: boolean },
+): boolean {
+  const namelessClientTools = options?.namelessClientTools !== false;
   if (!record(body)) return false;
   if (body.store !== false || body.background === true) return false;
   if (body.previous_response_id != null || body.conversation != null || Object.hasOwn(body, "stream_id")) return false;
   const input = body.input;
   if (typeof input !== "string" && !Array.isArray(input)) return false;
   const budget = { remaining: MAX_TOOL_ENTRIES };
-  if (body.tools !== undefined && !clientExecutedTools(body.tools, budget)) return false;
+  if (body.tools !== undefined && !clientExecutedTools(body.tools, budget, 0, namelessClientTools)) return false;
   if (typeof input === "string") return true;
   return input.every(item => {
     if (!record(item)) return false;
     if (item.type === "additional_tools" || item.type === "tool_search_output") {
-      return clientExecutedTools(item.tools, budget);
+      return clientExecutedTools(item.tools, budget, 0, namelessClientTools);
     }
     if (item.type === undefined) return typeof item.role === "string" && MESSAGE_ROLES.has(item.role);
     return typeof item.type === "string" && CLIENT_INPUT_ITEM_TYPES.has(item.type);
@@ -179,8 +253,7 @@ export function selfContainedChatBody(body: unknown): boolean {
  * undifferentiated no.
  *
  * `selfContained` is a predicate rather than a body, and the getter below is why: a provider
- * that never opted in must not pay to walk the input array, and the caller memoizes one answer
- * across every leg of the request.
+ * that never opted in must not pay to walk the input array.
  */
 export function ambiguousResendAllowanceFor(
   provider: Pick<OcxProviderConfig, "retryOnReset">,

@@ -2,7 +2,8 @@ import { observeAccountAutoPauseRevisions, snapshotAutoPauseFingerprints } from 
 import type { OcxConfig, OcxProviderConfig, ProviderCostOverlay } from "../types";
 import { configReasoningPinsConfigError } from "./provider-validation";
 import { carryPersistedTelemetry } from "./telemetry-carry";
-import { adoptCustomModelCatalogMigration, projectCustomModelCatalogMigration } from "../codex/custom-model-catalog-migration";
+import { adoptPersistedConfigMigrations, projectPersistedConfigMigrations } from "./persisted-projections";
+import { RESERVE_CAPABILITY_KEYS } from "./reserve-capability";
 import { refreshPreservedProviderOwner } from "../usage/user-cost-overlays";
 import { refreshConfigDerivedRegistries } from "./derived-registries";
 import {
@@ -92,6 +93,31 @@ function applyModelCostRowReplacement(config: OcxConfig): void {
   provider.modelCosts = costs;
 }
 
+type PriceMultiplierReplacement = { provider: string; multiplier: number | null };
+const priceMultiplierReplacements = new WeakMap<OcxConfig, PriceMultiplierReplacement>();
+
+/** Explicit multiplier PUT owns the field, even when it equals the baseline or is already absent. */
+export function withPriceMultiplierReplacement(
+  config: OcxConfig, provider: string, multiplier: number | null, save: () => void,
+): void {
+  const previous = priceMultiplierReplacements.get(config);
+  priceMultiplierReplacements.set(config, { provider, multiplier });
+  try { save(); }
+  finally {
+    if (previous) priceMultiplierReplacements.set(config, previous);
+    else priceMultiplierReplacements.delete(config);
+  }
+}
+
+function applyPriceMultiplierReplacement(config: OcxConfig): void {
+  const replacement = priceMultiplierReplacements.get(config);
+  if (!replacement) return;
+  if (!Object.hasOwn(config.providers, replacement.provider)) throw new Error("pricing provider was removed before persistence");
+  const provider = config.providers[replacement.provider]!;
+  if (replacement.multiplier === null) delete provider.priceMultiplier;
+  else provider.priceMultiplier = replacement.multiplier;
+}
+
 /**
  * Adopt a committed discovery decision and its merge baseline as one synchronous step.
  * Visibility writers assign and save synchronously; any future writer yielding between
@@ -99,7 +125,8 @@ function applyModelCostRowReplacement(config: OcxConfig): void {
  */
 export function adoptPersistedModelDiscovery(
   config: OcxConfig,
-  persisted: Pick<OcxConfig, "modelDiscovery" | "disabledModels">,
+  persisted: Pick<OcxConfig, "modelDiscovery" | "disabledModels">
+    & { selectedModels?: Record<string, string[] | undefined> },
 ): void {
   config.modelDiscovery = structuredClone(persisted.modelDiscovery);
   config.disabledModels = structuredClone(persisted.disabledModels);
@@ -107,6 +134,14 @@ export function adoptPersistedModelDiscovery(
   if (baseline) {
     baseline.modelDiscovery = structuredClone(persisted.modelDiscovery);
     baseline.disabledModels = structuredClone(persisted.disabledModels);
+  }
+  // `admit` (#8236) widens a provider's committed selection. Move live and baseline together so
+  // the running catalog shows the arrival and a later save does not read the old list as an edit.
+  for (const [name, selected] of Object.entries(persisted.selectedModels ?? {})) {
+    const live = config.providers[name];
+    if (live) live.selectedModels = structuredClone(selected);
+    const base = baseline?.providers[name];
+    if (base) base.selectedModels = structuredClone(selected);
   }
 }
 
@@ -118,6 +153,25 @@ export function adoptPersistedAdvisor(config: OcxConfig, persisted: OcxConfig["a
   if (baseline) baseline.advisor = structuredClone(persisted);
   clearConfigTopLevelDeletionIntent(config, ["advisor"]);
   if (baseline) clearConfigTopLevelDeletionIntent(baseline, ["advisor"]);
+}
+
+/**
+ * Adopt stored combos into the live config and its rebase baseline together. Changing only the
+ * live rows would make a later save treat them as pending live edits and overwrite a newer disk edit.
+ */
+export function adoptPersistedCombos(
+  config: OcxConfig,
+  persisted: Readonly<Record<string, NonNullable<OcxConfig["combos"]>[string]>>,
+  ids: Iterable<string>,
+): void {
+  const baseline = liveConfigBaseline.get(config);
+  for (const id of ids) {
+    const stored = Object.hasOwn(persisted, id) ? persisted[id] : undefined;
+    for (const target of baseline ? [config, baseline] : [config]) {
+      if (stored !== undefined) (target.combos ??= {})[id] = structuredClone(stored);
+      else if (target.combos) delete target.combos[id];
+    }
+  }
 }
 
 /** Adopt the committed telemetry consent subtree without advancing unrelated pending live intent. */
@@ -589,6 +643,8 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
             ...(provenanceExists
               ? Object.keys(persistedDiagnostics.config as unknown as Record<string, unknown>)
               : []),
+            // An absent Reserve value reads as off, so a disk-only value is never left behind.
+            ...RESERVE_CAPABILITY_KEYS,
           ]);
           for (const key of Object.keys(persistedDiagnostics.config as unknown as Record<string, unknown>)) {
             if (!rebaseableKeys.has(key)) skipped.add(key);
@@ -611,6 +667,7 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
     // Recursive three-way merging preserves sibling rows; explicit PUT/reset
     // replaces only its model after merging, including absent policy fields.
     applyModelCostRowReplacement(config);
+    applyPriceMultiplierReplacement(config);
     if (claudeCodeBaseline.has(config)) {
       if (onDisk !== undefined) {
         const baseline = claudeCodeBaseline.get(config);
@@ -631,7 +688,7 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
     if (diskDeletedKeys.size) durableProjection.configRebaseProvenance = { version: 1,
       deletedTopLevelKeys: [...new Set([...configRebaseDeletionKeys(durableProjection), ...diskDeletedKeys])].sort() };
     const provenanceProjection = projectConfigRebaseProvenance(durableProjection);
-    const projectedConfig = projectCustomModelCatalogMigration(
+    const projectedConfig = projectPersistedConfigMigrations(
       onDisk,
       durableProjection,
     );
@@ -652,7 +709,7 @@ export function saveConfigPreservingClaudeCode(config: OcxConfig): void {
     } else {
       persist(projectedConfig);
     }
-    adoptCustomModelCatalogMigration(config, projectedConfig);
+    adoptPersistedConfigMigrations(config, projectedConfig);
     captureLiveTopologyBaseline(config);
     if (claudeCodeBaseline.has(config)) {
       claudeCodeBaseline.set(config, structuredClone(config.claudeCode));

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
 import type { ProviderAdapter } from "../../src/adapters/base";
 import type { AdapterEvent, OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { clearGenericFailoverHealth } from "../../src/oauth/generic-account-failover";
@@ -11,6 +12,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const resolver = await import("../../src/server/adapter-resolve");
 const resolveAdapter = resolver.resolveAdapter;
+let chargeSearchIterations = false;
 let attempts: OcxParsedRequest[] = [];
 let events: AdapterEvent[][] = [];
 let onAttempt: ((index: number, parsed: OcxParsedRequest) => void | Promise<void>) | undefined;
@@ -18,9 +20,14 @@ let onPacingSlotWait: (() => void | Promise<void>) | undefined;
 function fixture(provider: OcxProviderConfig): ProviderAdapter {
   return {
     name: "cursor",
+    hostedIterationSendLimit: 3,
     buildRequest: () => ({ url: provider.baseUrl, method: "POST", headers: {}, body: "" }),
     async *parseStream() { yield { type: "done" } as AdapterEvent; },
-    async runTurn(parsed, _incoming, emit) {
+    async runTurn(parsed, incoming, emit) {
+      for (let send = 0; chargeSearchIterations && send < 2; send++) {
+        const decision = incoming.sendBudget?.reserveDispatch({ sendClass: "transient", targetKey: "cursor" });
+        if (!decision?.allowed || !decision.permit.use()) throw new SendBudgetExhaustedError();
+      }
       const index = attempts.length;
       attempts.push(structuredClone(parsed));
       for (const event of events[index] ?? []) emit(event);
@@ -86,6 +93,7 @@ beforeEach(async () => {
   release = acquireOwnedSpendHome();
   clearGenericFailoverHealth();
   attempts = [];
+  chargeSearchIterations = false;
   onAttempt = undefined;
   onPacingSlotWait = undefined;
   for (let i = 0; i < 2; i++) await saveCredential("cursor", {
@@ -328,6 +336,45 @@ test("superseded 429 attempt cannot restore stale route state", async () => {
   expect(owner(attempts[1])).not.toBe("stale-superseded");
 });
 
+for (const scenario of ["failed", "missing", "cancel"] as const) {
+  test(`buffered search handles ${scenario} and releases the probe`, async () => {
+    releasedFixtureProbe = false;
+    const abort = new AbortController();
+    let cancelled = false;
+    fixtureSidecarResponse = new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (scenario === "cancel") return;
+        const event = scenario === "failed"
+          ? { type: "response.failed", response: { status: "failed", error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "limited" } } }
+          : { type: "response.created", response: { status: "in_progress" } };
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+        controller.close();
+      },
+      cancel() { cancelled = true; },
+    }), { headers: { "content-type": "text/event-stream" } });
+    const config = {
+      port: 0, defaultProvider: "fetchonly", webSearchSidecar: { backend: "exa", exaApiKey: "fixture-search-key" },
+      providers: { fetchonly: { adapter: "fetchonly", baseUrl: "https://fetchonly.test/v1", apiKey: "fixture-key", models: ["model"] } },
+    } as OcxConfig;
+    const pending = handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", signal: abort.signal, headers: { "content-type": "application/json", "x-fixture-probe": "held" },
+      body: JSON.stringify({ model: "fetchonly/model", input: "search", stream: false, tools: [{ type: "web_search" }] }),
+    }), config, { model: "", provider: "" });
+    if (scenario === "cancel") setTimeout(() => abort.abort(), 20);
+    const response = await pending;
+    // A failed terminal is a final Response object (HTTP 200), as on the adapter's own stream:false path.
+    expect(response.status).toBe(scenario === "failed" ? 200 : scenario === "missing" ? 502 : 499);
+    expect(response.headers.get("content-type")).toContain("application/json");
+    expect(releasedFixtureProbe).toBe(true);
+    if (scenario === "cancel") expect(cancelled).toBe(true);
+    else if (scenario === "failed") {
+      const body = await response.json() as { status?: string };
+      expect(body.status).toBe("failed");
+      expect(JSON.stringify(body)).toContain("rate_limit_exceeded");
+    } else expect(JSON.stringify(await response.json())).toContain("valid terminal");
+  });
+}
+
 for (const settlement of ["complete", "cancel", "error"] as const) {
   test(`a non-success sidecar body retains its probe until ${settlement}`, async () => {
     releasedFixtureProbe = false;
@@ -367,3 +414,22 @@ for (const settlement of ["complete", "cancel", "error"] as const) {
     }
   });
 }
+
+test("direct Cursor hosted search funds four model iterations", async () => {
+  chargeSearchIterations = true;
+  events = Array.from({ length: 3 }, (_, index) => [
+    { type: "tool_call_start", id: `search-${index}`, name: "web_search" },
+    { type: "tool_call_delta", arguments: JSON.stringify({ query: `fixture ${index}` }) },
+    { type: "tool_call_end" }, { type: "done" },
+  ]);
+  events.push([{ type: "text_delta", text: "fourth iteration answer" }, { type: "done" }]);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async input => {
+    if (String(input) !== "https://api.exa.ai/search") throw new Error("Unexpected network target");
+    return Response.json({ results: [{ title: "Fixture", url: "https://example.invalid/", text: "Result" }] });
+  }) as typeof fetch;
+  try {
+    expect(await run(true)).toContain("fourth iteration answer");
+    expect(attempts).toHaveLength(4);
+  } finally { globalThis.fetch = realFetch; }
+});

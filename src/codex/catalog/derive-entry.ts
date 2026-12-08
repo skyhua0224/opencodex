@@ -28,6 +28,8 @@ import {
 import { CATALOG_INACTIVE_REASON_FIELD, SPAWN_PRIORITY_FIELD } from "./subagent-roster";
 import { OCX_NATIVE_SOURCE_PRIORITY_FIELD } from "./native-priority";
 import { applyRoutedDescription } from "./ownership";
+import { applyRoutedCatalogDefaults } from "./routed-defaults";
+import type { RoutedCatalogDefaults } from "../../config/schema/routed-catalog-defaults";
 
 export function finishUpstreamNativeEntry(clone: RawEntry, priority: number, contextCap?: NativeContextLimitsInput): RawEntry {
   if (priority !== 9) clone.priority = priority;
@@ -99,6 +101,8 @@ function preservePinnedNativeCustomReasoning(model?: CatalogModel): boolean {
  * Cria uma entrada nativa ou roteada a partir do snapshot upstream, de um clone
  * do template ou de campos mínimos. Aplica os metadados e limites pertinentes
  * sem alterar o template nem herdar sua marca de nome ou histórico de prioridade.
+ * `routedDefaults` (#6872) only reaches ordinary routed rows, between routed normalization
+ * and provider/model metadata; native rows and Codex-forward native aliases ignore it.
  */
 export function deriveEntry(
   template: RawEntry | null,
@@ -108,6 +112,7 @@ export function deriveEntry(
   model?: CatalogModel,
   exactComboSlugs: ReadonlySet<string> = new Set(),
   contextCap?: NativeContextLimitsInput,
+  routedDefaults?: Readonly<RoutedCatalogDefaults>,
 ): RawEntry {
   const preserveExact = isExactComboCatalogModel(model, exactComboSlugs);
   // Go exposes model-specific upstream enums; synthetic tiers mislead subagent overrides.
@@ -173,11 +178,12 @@ export function deriveEntry(
       // native tool/search/responses-lite contract while preserving the routed slug and wire id.
       if (!codexForwardNativeCapabilityAlias) {
         normalizeRoutedCatalogEntry(e, model?.parallelToolCalls === true, model?.codexToolMode);
+        applyRoutedCatalogDefaults(e, routedDefaults);
       } else if (model?.codexToolMode !== undefined) {
         applyRoutedCodexToolMode(e, model.codexToolMode);
       }
       if (model) applyCatalogMetadata(e, model.provider, model.id, model.contextCap);
-      applyCatalogModelMetadata(e, model);
+      applyCatalogModelMetadata(e, model, preserveExact);
       if (model?.catalogKind) e.opencodex_catalog_kind = model.catalogKind;
       // Additive only. `visibility` is untouched: an inactive row must still be OFFERED, which is
       // the whole point of #1711 — operator disable is what removes rows, and it stays a separate
@@ -218,6 +224,7 @@ export function deriveEntry(
   applyRoutedDescription(entry, desc, model);
   if (isRouted) {
     applyRoutedCodexToolMode(entry, model?.codexToolMode);
+    if (model?.codexForwardNativeCapabilityAlias !== true) applyRoutedCatalogDefaults(entry, routedDefaults);
     applyReasoningLevels(
       entry,
       model?.reasoningEfforts,
@@ -231,7 +238,7 @@ export function deriveEntry(
     if (isGpt56NativeSlug(slug)) ensureGpt56ReasoningLevels(entry);
   }
   if (model && isRouted) applyCatalogMetadata(entry, model.provider, model.id, model.contextCap);
-  applyCatalogModelMetadata(entry, model);
+  applyCatalogModelMetadata(entry, model, preserveExact);
   if (model?.catalogKind) entry.opencodex_catalog_kind = model.catalogKind;
   // Same additive stamp as the templated path above. A routed row that reaches the no-template
   // fallback is still a served row, so omitting it here would make the field depend on whether a

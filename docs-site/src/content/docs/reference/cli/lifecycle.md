@@ -61,11 +61,35 @@ Grok and Claude stay pointed at the proxy that was already running. With a separ
 `OPENCODEX_HOME`, startup checks the default home's runtime record and managed Grok and
 Codex loopback destinations for a live opencodex owner before syncing. A custom home with
 no live owner still syncs normally; explicit `ocx sync` and `ocx grok apply` remain available.
-Stopping that sibling with `ocx stop` or a signal leaves their configuration alone as well. While it runs, the proxy also
+Stopping that sibling with `ocx stop` or a signal leaves their configuration alone as well.
+If the sibling serves a saved Remote Link, `ocx stop` verifies the running instance and its
+Link ownership and stops only that process. Unverified Link ownership or conflicting service
+manager approval leaves the process running and reports an ownership refusal.
+
+When startup is refused because proxy ownership is unverified, the error names the reason. For the
+two PID reasons (`pid-probe-failed`, `pid-identity-unverified`) it also names the recovery: if no
+OpenCodex proxy is running for this home, delete `runtime-port.json` and `ocx.pid` in
+`$OPENCODEX_HOME` (`~/.opencodex` when it is unset), then start again. A runtime record written by
+a current version carries its owner's process creation time and PID namespace, so on macOS, Windows
+and a Linux host's own PID namespace a recorded PID that another process reuses later (after a reboot,
+for example) is recognised and startup proceeds by itself. A container's own PID namespace is compared
+only within one boot: after a reboot, a reused PID there is recognised only when its readable command
+line shows a program other than OpenCodex, and startup still refuses when the command line is
+unreadable or the process belongs to another user; remove the two files once as above. A record
+written by 2.100.13 or earlier has no PID namespace: if its PID is reused, startup can keep refusing
+until you remove the two files once, and the record written next uses the new format. On Windows the
+creation time comes from the process handle, or from CIM when the handle cannot be opened; CI
+exercises the handle path on Windows runners, and the CIM path has not been checked on a real host.
+
+While it runs, the proxy also
 keeps Codex pointed at itself: when the opencodex routing in `~/.codex/config.toml` names another
 local port where no opencodex has answered for about 20 seconds (an instance that re-pointed it and
 then died, for example), the proxy re-points Codex at its own port and prints one warning. Codex
 threads opened in the meantime keep the dead address until you reopen them.
+
+An interactive foreground start may show an advisory about an installed managed service after the
+proxy is ready. The check does not block requests; an inconclusive result points to `ocx status`.
+The foreground proxy is not supervised, and the advisory never repairs or restarts a service.
 
 `--socks5` (default `127.0.0.1:10808`) saves `config.proxy` as a SOCKS5 URL and routes outbound
 HTTP(S) through a real SOCKS5 tunnel. `--socks5-off` clears only that saved SOCKS5 proxy; it
@@ -80,13 +104,37 @@ ocx start --port 10100 --socks5
 ocx start --socks5-off
 ```
 
-### `ocx stop [--json]`
+### `ocx stop [--json] [--deadline-ms <ms>]`
 
-An unsupervised Link Child handling a shutdown signal restores native Codex and managed Grok before releasing its listener, rechecking the served connection before each write. Service/Desktop supervision, sibling ownership, restart/recycle handoff and pending parent stop receipts preserve integrations. Shutdown rejects bound restart with `409 runtime_stopping`. Forced termination can bypass signal handlers; parent `ocx stop` restoration remains necessary. To route Codex through Home again after such a stop, start the Child (`ocx start`, or `ocx service start` for an installed service) and then run `ocx sync --restart-codex`. Starting alone does not reapply routing. A sync run while the Child is stopped still reapplies routing, which points Codex at a listener that is not running, so start the Child first.
+An unsupervised Link Child handling a shutdown signal removes file integrations created by the Link, then restores native Codex and managed Grok before releasing its listener, rechecking the served connection before each write. Pre-existing standalone file integrations and user edits are preserved. During that unsupervised signal cleanup, if file cleanup or native Codex/Grok restoration is refused, including unverified ownership, the listener stays bound with synchronization paused; repair the reported configuration or ownership evidence and retry `ocx stop`. To leave Home after a refused stop, `ocx disconnect --recover-config --yes` completes configuration recovery and restarts the retained Child as standalone OpenCodex. A stop or recovery still in progress continues to refuse restart. Service/Desktop supervision, sibling ownership and restart/recycle handoff preserve integrations. The Child defers native Codex and Grok restoration only when a verified running parent stop owns the matching receipt. File cleanup and its synchronization fence still run before the listener is released. A stale or unreadable receipt alone keeps the listener bound and the recovery evidence intact. Shutdown rejects bound restart with `409 runtime_stopping`.
+
+On Windows x64, when WMI returns no owner for a matching service wrapper, OpenCodex can verify the Windows account and process creation time through a live handle. A wrapper whose ownership remains unknown is left running. If the error specifically names Task Scheduler registration, use `ocx service status` to inspect that registration.
+
+An explicit `ocx stop` verifies that the running Child still serves the saved Link connection and supports the stop fence, then removes Link-created file integrations before stopping the process or service. If the saved connection is invalid, has changed owners, or file cleanup is refused, the command stops before terminating anything. Repair the saved connection or the reported ownership evidence and retry. The command also refuses before termination if an older recovery record would prevent native restoration; repair the reported evidence and retry. Native Codex/Grok restoration is then attempted by the stopping command after the Child exits. A refusal at that stage reports incomplete restoration and preserves recovery evidence; the listener is already stopped. Forced termination can bypass signal handlers; parent `ocx stop` restoration remains necessary. To route Codex through Home again after such a stop, start the Child (`ocx start`, or `ocx service start` for an installed service) and then run `ocx sync --restart-codex`. Starting alone does not reapply routing. With Home available, sync also reapplies its enabled file integrations. A sync run while the Child is stopped still reapplies routing, which points Codex at a listener that is not running, so start the Child first.
+
+The stopping command must record its recovery receipt before asking a service manager or process to stop. Linux requires kernel pidfd support for direct termination. On macOS, the direct path sends a single SIGTERM. If the direct stop fails, check the Child’s terminal or supervisor for the reason, repair the reported evidence, and retry `ocx stop`.
+
+If a Remote Link Child is still running an older version without the stop fence, such as v2.100.4, the current CLI refuses to stop it. To keep the saved Home connection:
+
+1. Close Codex, Grok and other clients routed through the Child before releasing its port.
+2. Stop the old runtime using its original owner. Press Ctrl+C in its foreground terminal, use Stop and quit its Desktop supervisor, or run `ocx stop` from the **old installation** for a background service, including Windows Task Scheduler.
+3. With the old runtime down, run `ocx stop` from the **current installation**, using the same `OPENCODEX_HOME` and client homes. This completes file-route cleanup and keeps the saved connection. Keep clients closed and resolve any restoration errors before continuing. On Linux this also works without a reachable systemd user manager when the installer unit and service installation records are absent and the known local endpoints are down.
+4. Start the current runtime with `ocx start`, `ocx service start` for an installed service, or the updated Desktop app for a Desktop-managed runtime. Run `ocx sync --restart-codex` once the Child is serving.
 
 Stop the running proxy (by PID), remove the PID file, and restore native Codex for standalone owners. If a managed
 background service is installed, `ocx stop` also stops it first so it cannot respawn the proxy.
-On a connected hub client, `ocx stop` leaves Codex routing, its
+If the listener cannot prove its role, a standalone runtime record can still authorize the ordinary stop
+when its recorded process creation identity matches the live PID and there is no Link evidence.
+An older record without a creation identity requires a same-user OpenCodex start process that owns
+the recorded listener. A wildcard record requires a wildcard listener, and an IPv4 loopback record
+requires an exact loopback listener. On Linux and macOS, the process home and the caller's home
+must resolve to the same directory, including through symlinks. Windows uses the
+owner SID, start arguments, and exact listener ownership because CIM does not expose the process environment.
+The CLI leaves the process running if it cannot establish that match or verify a supervisor.
+If a live tracked PID could still be a Link Child, `ocx stop` leaves it running until it can verify
+its role or tie the PID to a matching service registration. Run `ocx service status` to identify
+its supervisor, or check the foreground terminal. Repair the runtime or saved Link records and retry.
+A native client that cannot prove whether it serves a Link or Hub connection refuses to stop. Update and restart older native clients through their supervisor, then retry. On a connected hub client, `ocx stop` leaves Codex routing, its
 model catalog and the Grok config as they are, including after a successful API stop: the connection
 owns them, and `ocx start` serves them again without re-injecting routing. Use `ocx disconnect` to hand Codex back to its own account. If Codex on a connected
 client already reads native routing, `ocx status` names `ocx sync --restart-codex` to point it back.
@@ -105,7 +153,9 @@ read. Older or unverified runtimes are refused before
 stop actions. Update/restart that runtime through its supervisor and retry; use `ocx disconnect`
 only when you intend to release the connection-owned integrations.
 Repeated stops of an already-stopped client confirm service-manager inactivity and absence at the
-known local endpoints before returning the normal not-running result.
+known local endpoints before returning the normal not-running result. With configured port `0`,
+the recorded runtime port supplies the endpoint; without a concrete recorded endpoint, the stop
+refuses because runtime absence cannot be proved.
 While the OpenCodex desktop app is running, `ocx stop` does not keep the proxy down: the app treats
 it as an unexpected exit and starts a proxy again, within seconds for one it started and after about
 a minute for one it had only attached to. Use the app's tray **Stop proxy** (for a proxy the app
@@ -140,6 +190,68 @@ and is still owed, and 81 when a dashboard update that will restart the proxy ha
 and its catalog to the restarted proxy instead of restoring native Codex. With 81 the proxy is
 down, and the restarted proxy releases the kept teardown after its first sync; if it never starts,
 the next `ocx stop` restores native Codex.
+
+#### Windows service stop
+
+On Windows, `ocx stop` stops a registered Task Scheduler task or native WinSW service with a
+checked stop. It ends the task, then ends only the `wscript.exe` and `cmd.exe` wrapper processes
+it can tie to this installation (this home's launcher or service script, a parent chain that leads
+to the proxy or to the Task Scheduler service, and a recorded start time), and waits for them to
+exit. Only then does it stop the proxy gracefully. Afterwards it confirms that the port stays free
+for about six seconds and that no wrapper started again, so a wrapper's restart loop cannot bring
+the proxy back behind a successful stop.
+
+OpenCodex verifies that the scheduled task launches this installation under your Windows account
+and checks the account for its triggers and each running instance before stopping it. An owned, disabled task with
+no running instances counts as idle. A queued task prevents OpenCodex from confirming the stop.
+If verification fails, check the launcher, trigger accounts and run-as account in Task Scheduler.
+Ending its running instances does not repair its registration. Repair a registration you own,
+or contact its owner or administrator. The stop refuses further actions once its time limit has
+passed, cancels the owned stop helper, and retains confirmed changes in its result even if
+final verification is still pending when the time limit expires.
+If the helper has not answered by the deadline after approval was sent, the CLI reports that
+it could not read the service state (`state-unknown`) and marks the stop as failed.
+
+OpenCodex terminates a wrapper directly only after verifying that it belongs to your account.
+It ignores wrappers proven to belong to another user. If it cannot verify the owner of a wrapper
+eligible for termination, stop it from its owning Windows session using Task Manager and retry.
+If OpenCodex cannot confirm a wrapper's exit without a process handle, as can happen on ARM64,
+check it in Task Manager from its owning session, stop it if it is still running, and retry.
+
+When the service cannot be proven stopped, `ocx stop` sends no stop request to the proxy and
+does not proceed to shared native restoration. On a Remote Link Child, preflight may already have
+removed Link-owned file integrations and paused sync; repair the service stop and retry `ocx stop`.
+The command fails. With `--json` the summary keeps `outcome: "failed"` and `proxy: "unknown"`,
+and adds `serviceStopReason`:
+
+| `serviceStopReason` | Meaning | What to do |
+|---|---|---|
+| `access-denied` | Ending the task or a wrapper was denied, usually an elevated task stopped from an unelevated terminal | Run `ocx stop` from an elevated terminal |
+| `unbound-wrapper` | A wrapper running this home's service script could not be tied to the service, for example one started by hand | End that `wscript.exe`/`cmd.exe`, then retry |
+| `evidence-unreadable` | The task, wrapper, or service state could not be verified, or the port could not be confirmed free | Follow the stop message or check `ocx service status`, then retry |
+| `unverified-budget` | The time left could not hold a verified stop, so nothing was changed | Retry from a terminal |
+
+If another program is listening on the port after this installation's processes are gone, the
+stop still succeeds and `--json` reports `portHeldByForeign: true`. Both fields are additive and
+no new `outcome` value exists. `serviceStopReason` is omitted when there is nothing to report;
+`portHeldByForeign` appears (`true` or `false`) whenever the port check ran, and is omitted otherwise.
+
+`--deadline-ms <ms>` bounds the whole stop, measured from the moment the command started. Before
+changing anything the stop checks that the time left can hold its worst case (about 57 seconds for
+a registered Task Scheduler service with default settings) and otherwise refuses with
+`unverified-budget`. Without the flag the stop reads `OCX_STOP_DEADLINE_MS` (the desktop app sets
+it) and otherwise uses 60 seconds. macOS and Linux ignore both.
+
+The stop ends the running instance only. The task's logon and unlock triggers stay enabled, so the
+proxy comes back at the next logon or unlock; use `ocx service uninstall` to remove the service.
+`ocx service stop`, `ocx service uninstall`, `ocx uninstall` and `ocx service install` use the
+same checked stop: uninstall and install refuse before deleting or replacing the task when the
+service cannot be proven stopped, and install also stops when another program holds the port. On
+Windows on Arm the wrappers cannot be ended yet, so a stop that would need to end one reports
+`evidence-unreadable`; end the wrapper by hand, then retry.
+
+During a Task Scheduler install, unused time from the process scan can give the CLI up to
+four seconds to verify the registered task and stop its running instances within the same deadline.
 
 For a desktop-approved takeover, `ocx stop --json` also accepts the complete set of
 `--expect-*` values supplied by `ocx resolve --json`. On Windows, this guarded stop can
@@ -189,8 +301,11 @@ to start its own replacement on the same port. If the replacement does not answe
 restart budget it is stopped, and the old runtime binds the port again and keeps serving; the
 command then reports the restart as not completed. A client runtime run by a background service or
 the desktop app refuses the request and keeps serving ("Restart not performed; the running client
-runtime was kept"); restart it with `ocx service restart` or from the app. See
-[Remote Link apply parity](#remote-link-apply-parity).
+runtime was kept"); restart it with `ocx service restart` or from the app. A client runtime that
+carries only `OCX_SERVICE=1` (a service installed before 2.49, or a proxy started by `ocx claude`,
+`ocx codex` or `ocx opencode`) cannot show its owner and is always refused, with nothing stopped:
+re-register its service once with `ocx service repair`, or, for a companion's proxy, run `ocx stop`
+and start it again. See [Remote Link apply parity](#remote-link-apply-parity).
 
 If package files or the Bun runtime remain incomplete after the installer exited or failed,
 run `ocx status`, stop any running proxy through its owner (`ocx stop`, or its service or
@@ -280,6 +395,11 @@ changed to `openai`, `exec` is normalized to `cli`, and the event marker is set.
 legitimate dedicated-provider history. Back up the state and run it only when that full scope is
 intended.
 
+Preflight stops before relabeling and reports `history_rollout_uninspectable` if a thread’s history
+exists only as `.jsonl.zst`, the last record lacks a terminating newline, or the final records
+cannot be classified within the 16 MiB read limit.
+Leave the existing files in place. This command does not rebuild the mobile conversation index.
+
 ### `ocx recover-history --ocx-compaction <thread-id> --yes`
 
 Repair one thread that was compacted through a routed provider before resuming it through native
@@ -323,6 +443,13 @@ restart the proxy using the intended current installation; for a background serv
 `ocx service repair` would reload nothing and keep the old process serving. If the proxy is newer, upgrade the CLI
 or resolve `PATH` to the intended installation. These diagnostics do not repair the service or
 change whether requests are allowed.
+
+Status and `ocx doctor` also check whether `ocx start` would be refused because proxy ownership cannot be
+verified, the same read-only check the start runs, bounded to one second: status when no proxy answers its
+health check, doctor when it finds no verified live proxy. If so,
+the proxy line and doctor's hint show the start error's text with its recovery step, and `--json` reports
+`proxy.startupRefusal: { reason, message }` (otherwise `null`). It describes the current state, not an earlier
+failure; a check that only runs out of time reports nothing, and a connected client is not checked.
 
 If an update restart reports a blank hostname in the runtime record, it leaves the proxy running.
 Use `ocx status` and `ocx service status` as clues, not proof of ownership or the actual bind.
@@ -497,6 +624,19 @@ The CLI's own `--json` output is deliberately narrower than the HTTP body: it em
 `unreachable`. Exit codes are 0 for ready; 1 for not-ready, pending, failed, timeout, or
 unreachable; and 64 for invalid arguments.
 
+If the proxy startup output says the Codex home is missing, start Codex once to initialize it
+or point `CODEX_HOME` at its existing home, then run `ocx sync`. A successful sync repairs
+routing, but `failed` records the startup result for that listener. Restart the proxy and run
+`ocx ready` to check the new process.
+
+For a CLI-managed service, use the registered `CODEX_HOME` and `OPENCODEX_HOME`. If an older service definition omits these paths, run `ocx service repair` once with those settings. Initialize the Codex home if needed, run `ocx sync`, then restart the service. For a Desktop-managed proxy, restart from the app.
+
+To move a CLI service to another existing Codex home, run `ocx service uninstall` with the original settings. If it removes the service but reports a native Codex restore failure, correct the reported error and run `ocx restore` with those same settings.
+
+If a failed restore leaves a pending teardown receipt on Windows, complete teardown with `ocx stop` from the owning installation and original homes before switching. `ocx update` refuses to replace the package while that receipt remains.
+
+Once removal and restoration have succeeded, keep `OPENCODEX_HOME`, select the new `CODEX_HOME`, and run `ocx service install` with the original backend and options. With the new settings, run `ocx sync` and check `ocx ready`. If startup failed, follow the recovery steps above.
+
 On a Remote Link Child, readiness also covers the link. While the link cannot carry a request,
 `/readyz` answers `503` with `status: "pending"` and `link: {state: "unavailable", reason}`, so
 `ocx ready --wait` keeps waiting until the link is back; a working link adds
@@ -518,10 +658,16 @@ warning; the desktop uses `proxy-newer` to keep a takeover from downgrading the 
 Liveness has three answers: `live`, `absent-proven` (every recorded and configured endpoint
 definitively refused or answered non-opencodex), and unknown — a timed-out probe or a listener
 that withholds `/healthz` exits 1 rather than reading as absent, so only `absent-proven` may
-authorise starting a new runtime. The port is the live listener's port when a proxy answers,
+authorise starting a new runtime. One timeout is settled instead: when `hostname` is one of this
+machine's own non-loopback addresses (a Tailscale or LAN IP) and the connect itself times out,
+which Windows does for an unbound local address, resolve tries an exclusive bind on that address
+and port. Only a bind that succeeds counts as absent; a port already in use stays unknown. The port is the live listener's port when a proxy answers,
 otherwise the configured port (default 10100). Exit 0 carries a trustworthy verdict; exit 1 means
 the CLI could not resolve — including an invalid `config.json`, which is never repaired to
-defaults here — and the caller must refuse to guess; any unknown argument exits 64. Discovery uses
+defaults here — and the caller must refuse to guess. With `--json`, exit 1 still prints one
+document, `{"schema":"ocx-resolve/1","ok":false,"reason":…,"error":…}`, where `reason` is
+`config_unreadable`, `config_invalid`, `discovery_failed`, or `liveness_unknown` and `error`
+repeats the stderr message; it has no liveness or port field. Any unknown argument exits 64. Discovery uses
 the same ownership-safe probe budget as `ocx start`, because a false "nothing listening" answer
 is how duplicate proxies happen. The verb is read-only and skips the shim auto-restore preflight.
 
@@ -589,7 +735,7 @@ See [v2 outcomes](/reference/cli/agents/#explicit-v2-target-and-outcome) and
 for target, scope and spending boundaries. A reset-grant status read can contact
 upstream status but never consumes or resumes a grant.
 
-### `ocx sync [--expect-link <linkId> | --expect-hub-key <apiKeyId>] [--local-only] [--json] [--restart-codex] [--restart-app-server-only]` <span id="ocx-sync---restart-codex---restart-app-server-only"></span>
+### `ocx sync [--expect-link <linkId> | --expect-hub-key <apiKeyId>] [--local-only] [--json] [--restart-codex] [--restart-app-server-only] [--child <linkId>]... [--restart-children[=app-server] | --restart-children=codex --yes]` <span id="ocx-sync---restart-codex---restart-app-server-only"></span>
 
 On a Remote Link Home, a successfully committed current catalog is also synced to eligible linked
 Children. `--local-only` disables this fan-out. `--json` prints one `ocx.sync.fanout/1` result with
@@ -599,19 +745,34 @@ and an actionable `hint` in JSON and human output. Update OpenCodex on an older 
 use **Check for Updates** in the signed-in Desktop tray. A link
 mismatch may require re-linking the Child, while an updating Child can be retried after the update.
 The Home's own nonzero exit code is returned unchanged. When the Home exits 0, a connected Child
-skipped during fan-out, a failed or timed-out Child, or an unreadable link store produces exit 6.
-Intentional skips such as client-initiated links and `--local-only` keep their existing exit behavior.
+skipped during fan-out, a failed or timed-out Child, a requested Child restart that did not certainly
+happen, or an unreadable link store produces exit 6. Intentional skips such as client-initiated links,
+`--local-only`, links left out by `--child` (`not-selected`) and Children held by a Child operation
+(`child-busy`) keep their existing exit behavior.
 An unreadable link store produces a path-free error in human output. Exit 7 is reserved
 for an update in flight.
 If the Home sync throws in JSON mode, stdout still contains one result document and stderr gives a
 sanitized failure message.
 
-Fan-out never requests a Codex app or app-server restart on a Child. Use GOAT, run
-`ocx sync --restart-codex` on a full `ocx` Child, or restart the Codex desktop app and long-lived `app-server` processes separately on a lightweight `ocx-child` Child if a Codex restart is needed. The Child's pinned sync may
-still restart its own OpenCodex client runtime after applying changed Home settings. If the Home
-times out and stops its local SSH process, a remote sync already running may continue on the Child.
+Fan-out requests no Codex restart on a Child unless you pass `--restart-children` (app-servers) or
+`--restart-children=codex --yes` (the Codex desktop app, which ends live conversations and needs a
+signed-in desktop session on that machine). The Home syncs each selected Child first, reads that
+Child's activity again, and only then sends the restart as a second pinned sync. It skips the
+restart, never the sync, for a Child that is relaying a model request at that moment
+(`restart-skipped:link-active`) or whose activity it cannot read (`restart-skipped:activity-unknown`),
+for Windows Children (`restart-skipped:windows`) and for `ocx-child` (`restart-unsupported:ocx-child`),
+and then exits 6. A link whose Child kind is not recorded still receives the restart flag on that
+second sync, which is how the Home learns that it runs `ocx-child`; `ocx-child` ignores the flag. If
+the restart could not be sent, or was sent but its result is unknown, the Child's row reads
+`restart-not-run` or `restart-result-unknown` and the exit is also 6. As with
+`ocx link restart-codex`, this protection is best-effort: a request that starts between that read and
+the restart can still be ended. `--child <linkId>` (repeatable) fans out only to those links; the
+others are reported `not-selected`. A Child busy with a Child operation such as `ocx link update` is
+skipped as `child-busy`. The Child's pinned sync may still restart its own OpenCodex client runtime
+after applying changed Home settings. If the Home times out and stops its local SSH process, a remote
+sync already running may continue on the Child.
 
-If an update is in flight or the shared update/sync mutex cannot be determined, sync changes nothing, reports `update-in-flight`, and exits 7. If another sync holds the mutex, it reports `sync-in-progress` and exits 1; a Home counts that Child as failed and exits 6 when its own sync succeeded. With `--json`, either refusal prints one result document with the Home skipped and the refusal reason in `fanout.reason`.
+If an update is in flight or the shared update/sync mutex cannot be determined, sync changes nothing, reports `update-in-flight`, and exits 7. When a marker left by an interrupted update in OpenCodex 2.100.x or earlier causes the refusal, stderr also names the marker and its recovery; see [Update Failed](/troubleshooting/update-failed/#if-every-update-and-sync-says-update-in-flight). If another sync holds the mutex, it reports `sync-in-progress` and exits 1; a Home counts that Child as failed and exits 6 when its own sync succeeded. With `--json`, either refusal prints one result document with the Home skipped and the refusal reason in `fanout.reason`.
 
 An explicitly requested restart also runs after a successful committed `config.toml` change, even if the catalog and cache bytes are unchanged. A configuration-only no-op, refusal, preflight, or rolled-back write does not trigger it. Without a restart flag, sync never automatically restarts Codex.
 
@@ -734,18 +895,18 @@ ocx catalog pull https://proxy.example.com/v1/catalog \
 The value is sent as a Bearer token but is never accepted as an argv value. Redirects are refused,
 so authorization cannot cross origins. Catalog and cache writes use the shared Codex catalog lock
 and atomic writer. A failed fetch, validation, lock acquisition, catalog write, or cache rebuild
-preserves the last-known-good files. Identical catalog bytes are a no-op that preserves mtimes and
-never touches processes. `--restart-codex`, `--restart-app-server-only`, and the deprecated
-`--restart-desktop-app` alias mean the same thing here as they do on `ocx sync` and
-`ocx sync-cache`, and they apply only after a real write.
+preserves the last-known-good files. `--restart-codex`, `--restart-app-server-only`, and the
+deprecated `--restart-desktop-app` alias select the same processes as on `ocx sync` and
+`ocx sync-cache`. For a catalog pull, they apply only when the catalog itself is written.
 
 The URL must name `/v1/catalog` at the host root. A reverse proxy that serves the endpoint under a
 path prefix is not supported by this command.
 
 The command downloads the full catalog and compares bytes locally instead of issuing an `ETag` /
-`If-None-Match` conditional request. Identical bytes are treated as a complete no-op, so a
-Codex home whose catalog is correct but whose `models_cache.json` is missing or stale is not
-repaired by this command; use `ocx sync-cache` for that.
+`If-None-Match` conditional request. Identical catalog bytes leave the catalog file untouched.
+The command still repairs a missing or stale `models_cache.json`; in that case, the result can
+report `status: "unchanged"` with `cacheSynced: true`. If both files already match, their
+modification times are unchanged.
 
 `--json` emits one stable envelope on stdout. `schemaVersion`, `ok`, `status`, `catalogWritten`,
 `cacheSynced`, and `codexRestarted` are always present. `codexRestarted` still means app-servers
@@ -781,6 +942,21 @@ services. A native WinSW definition created before this behavior needs `ocx serv
 to refresh its XML before it can hand off to a newer install.
 
 ### `ocx service [install|repair|restart|start|stop|status|uninstall|remove]`
+
+If `ocx service start` reports that the Windows Task Scheduler service is not installed,
+run `ocx service install` to register it. `start` exits with status 1 when the registration is missing.
+
+On Windows, the install syntax is `ocx service install [--native|--scheduler] [--allow-uac]`.
+For a fresh Task Scheduler install, the CLI first tries to register the task with the current
+permissions. If Windows denies access, run `ocx service install --scheduler` from an administrator
+PowerShell, or run `ocx service install --scheduler --allow-uac` to allow Windows to ask for elevation.
+The CLI also recognizes the Korean Task Scheduler message `오류: 액세스가 거부되었습니다.` and displays the same instructions.
+The prompt still requires approval and installation can still fail. Without the flag, the CLI
+opens no UAC prompt for registration or for cleanup if the install fails. When rollback attempts to delete the task,
+the CLI reports whether it is still registered if it can verify the result. After any failed install,
+check `ocx service status` before retrying.
+The flag applies only to an explicit Task Scheduler install. WinSW (`--native`) and
+`ocx service repair` have their own elevation behavior.
 
 On Windows Task Scheduler, the service wrapper restarts the proxy after five seconds
 even when an external tool terminates it with exit code 0. If another opencodex proxy
@@ -822,6 +998,30 @@ On macOS, launchd instead uses the package-local Bun and CLI paths selected duri
 repair. This prevents a mutable PATH shim from receiving the service API token and configured proxy
 environment on a later restart. After upgrading a version-manager installation, run
 `ocx service repair` to refresh those paths before restarting the service.
+
+The macOS agent uses launchd's `Interactive` resource policy because Codex and dashboard requests
+depend on its responsiveness. This avoids the default daemon CPU and I/O throttling under load.
+After upgrading an existing installation, `ocx service repair` applies this policy as well.
+
+If launchd refuses the changed definition and its state can be checked, repair reports failure
+and attempts to restore the previous definition; a job still serving the expected command is left
+running with the previous plist back on disk. A matching command alone cannot confirm the new policy.
+If the initial launchd probe cannot check state, repair refuses before writing a new plist or backup.
+If the probe immediately after bootstrap cannot check state, repair keeps the new plist and any backup without another eviction:
+a refused bootstrap throws, while an accepted bootstrap reports an unverified reload with a warning.
+For an unchanged definition, a successful recovery kickstart followed by an uncheckable probe can still trigger another eviction.
+Inspect the job with `launchctl print gui/$(id -u)/com.opencodex.proxy` before retrying repair.
+An unconfirmed definition remains pending across repairs, including after a token change. Registration
+is retried only when the initial launchd probe is checkable; a GUI login session may be required.
+Repair preserves any original backup successfully created until bootstrap is accepted and the probe
+confirms the matching job. Backup creation is best-effort; a fresh installation has no prior definition.
+Identical disk bytes and command alone cannot make a pending repair a no-op. Fresh installation
+removes orphaned recovery files, and full uninstall removes them even when the plist is absent.
+Fresh-install recovery cleanup, pending-marker removal and uninstall cleanup ignore only already-missing
+files; another error in these steps reports failure without deleting install state. After a verified
+repair has written install state, removing the `.prev` backup is best-effort; failure there does not
+change the repair's reported success.
+
 Launchd restarts the proxy after a crash or failed restart handoff, but leaves it stopped when
 the service deliberately exits cleanly because the desktop app owns the runtime. Run
 `ocx service repair` once to apply this behavior to a service installed by an older version.
@@ -844,7 +1044,7 @@ If the proxy is newer instead, check the CLI installation and `PATH` as describe
 | Subcommand | Action |
 | --- | --- |
 | none | Install and start when absent; otherwise `repair` the existing service. A healthy Windows scheduler definition is reused; a stale definition may be re-registered and require elevation. |
-| `install` | Create and start the service. Registers it, which on Windows needs elevation. |
+| `install` | Create and start the service. Windows Task Scheduler first tries to register a new task with the current permissions. |
 | `repair` | Refresh an installed service in place. On macOS, the manager is reloaded only when something changed, so a healthy, unchanged job keeps running and the repair is not an outage. On Linux and Windows, the service is restarted; a healthy Windows scheduler definition is reused, while a stale definition may be re-registered and require elevation. |
 | `restart` | The same refresh and a guaranteed restart on every platform. On macOS an unchanged, already-loaded job is kickstarted in place. Not an alias of `repair`. |
 | `start` | Start an installed service. |
@@ -1014,16 +1214,17 @@ echoing localized child stderr, which may use a different Windows code page. An 
 unreadable task after a failed delete keeps exit code 1 alone from confirming an access
 denial; recognized access-denied text from the delete is still classified as one.
 
-On Windows, creating the Task Scheduler entry requires elevation. Recognized localized
-access-denied text keeps the existing guidance path. If that text is unreadable, the fallback
-requires the owned command shape `/create /tn opencodex-proxy /xml <non-empty-path> /f`, status 1,
-and a confirmed non-elevated token; the dashboard's Startup Safety action can then request UAC
-automatically. If that fallback cannot determine the token state, it retains the original scheduler
-error. Foreign tasks and operations can never emit the automatic-elevation marker. Approve the
-dashboard UAC prompt or rerun `ocx service install` in an elevated PowerShell window.
+When the Windows scheduler task is absent, OpenCodex registers it without `/f`. Plain
+`ocx service install` reports a recognized access denial without opening a UAC prompt.
+Choosing **Install** for Task Scheduler in the dashboard runs `ocx service install --allow-uac`,
+so the CLI can ask for elevation if Windows denies registration.
 
-For a fresh install where the OpenCodex scheduler task is confirmed absent, UAC approval now
-happens before the installer stops any existing proxy. Its unique registration XML is staged in
+When replacing its own existing task with `/f`, OpenCodex can also interpret exit code 1
+as access denied if it confirms the process is running without elevation. The dashboard's
+separate elevation retry applies only to **Install**. **Repair** handles its own elevation.
+
+For a fresh install where the OpenCodex scheduler task is confirmed absent, registration and any
+required UAC approval happen before the installer stops an existing proxy. Its unique registration XML is staged in
 an ACL-hardened private directory outside the OpenCodex config root, and the task is registered
 without being run. Only after
 registration succeeds does OpenCodex remove that XML, require ownership metadata for a genuinely
@@ -1178,8 +1379,14 @@ must supply it in Codex's environment.
 Use the maintained shim installed by `ocx codex-shim install`. When the launching context resolves
 this shim, it reads the token file created by OpenCodex and supplies the variable to Codex.
 Desktop, cron, and service launches must use a PATH or launcher path that selects the shim;
-installation does not configure those environments automatically. Codex's own child processes
-may still inherit the token.
+installation does not configure those environments automatically. Codex Desktop and other GUI
+launchers that spawn their own `codex` binary directly bypass a healthy CLI shim and will fail with
+`Missing environment variable: OPENCODEX_API_AUTH_TOKEN` in Hub mode unless that app's environment
+receives the variable from `$OPENCODEX_HOME/service-api-token` or the machine connects via
+[Remote Link](/guides/remote-link/) (whose local loopback relay attaches the link key with no
+`env_key`; `--desktop-authless` is inert on a connected client). `ocx connect`, `ocx connect status`,
+and `ocx doctor` surface this GUI shim-bypass caveat without printing any token material. Codex's
+own child processes may still inherit the token.
 
 Do not export this bearer token from a shell startup file or copy it into `config.toml`. The
 `service-api-token` file contains the raw token, not `NAME=value` assignments, so it cannot be used
@@ -1230,8 +1437,8 @@ Automation can discover support with `ocx capabilities --contracts --json`; the
 cannot be combined with `--route` or `--mutating-only`.
 
 ```bash
-ocx update --plan --json [--tag latest|preview | --version <version>]
-ocx update --yes --json [--version <version>] [--expect-plan <token>] [--not-after <unix-ms>]
+ocx update --plan --json [--tag latest|preview | --version <version> [--allow-downgrade]]
+ocx update --yes --json [--version <version> [--allow-downgrade]] [--expect-plan <token>] [--not-after <unix-ms>]
 ```
 
 Plan emits one `ocx.update.plan/1` JSON object: `currentVersion`, `targetVersion`,
@@ -1241,7 +1448,16 @@ read-only. Reasons are `desktop-app-owned`, `source-checkout`, `mise-managed`,
 `installer-unknown`, `plan-unavailable`, `serving-install-unknown`,
 `cli-not-serving-install`, `runtime-ownership-refused`, `target-unresolved`,
 `downgrade-refused`, and `up-to-date`. `desktop-app-owned` directs updates to the
-Desktop app; uncertain serving identity refuses rather than guessing. Run `ocx start`
+Desktop app; uncertain serving identity refuses rather than guessing. When no earlier
+refusal applies (for example `desktop-app-owned`), a `--version` older than the installed
+one plans as `downgrade-refused` unless `--allow-downgrade` is also given; the flag requires `--version`, never goes below `2.97.0` (the first release with
+this contract), and changes no other refusal. Releases before the one that added the flag reject it
+as invalid usage (64), so pass it only when the target is older than the installed version. A version that is not
+published plans as `target-unresolved`. A CLI that a Debian
+package owns (the Linux desktop package installs `/usr/bin/ocx`) plans as `installer-unknown`;
+`ocx update` names the package update instead, which needs root
+(`sudo apt install ./OpenCodex-VERSION-linux-amd64.deb`), and a Home's `ocx link update`
+reports a Child CLI at `/usr/bin/ocx` as the owner action `deb-managed` with that command. Run `ocx start`
 or `ocx stop` to settle a stale runtime record before planning again.
 
 Apply emits one `ocx.update.result/1` object with `applied`, `fromVersion`,
@@ -1260,9 +1476,105 @@ Orchestrated apply exits 0 when verified or already up to date, 10 on refusal,
 the runtime when required), 12 when the outcome is unverified or still running,
 and 64 for invalid usage. `rolledBack` is true only when an actual installer
 rollback and its verification succeeded. A plan command emits its plan with exit 0;
-the `canApply` and `reason` fields describe eligibility.
+the `canApply` and `reason` fields describe eligibility. An apply that exits 10, 11 or 12 also writes one line to stderr,
+`opencodex: update refused|failed|unverified (<code>): <reason>`, matching its exit code and the
+`error` code; stdout carries only the JSON result. Invalid usage (64) prints the usage line instead.
 
-Compiled standalone installs, including the Windows MSI Desktop bundle, are updated through **Check for Updates…** in OpenCodex Desktop, or by reinstalling the standalone binary from [GitHub Releases](https://github.com/lidge-jun/opencodex/releases). `ocx system update check` reports `installer: "standalone"`, `canUpdate: false`, and `reason: "standalone_install"` with that guidance. `ocx update` exits unsuccessfully with the same hint; it does not run a package-manager update for the compiled executable. A genuine source checkout still reports `installer: "source"` and `reason: "source_checkout"`.
+An orchestrator can run the installed `ocx` by absolute path from a shell whose
+`PATH` has no npm or Bun. For npm and Bun global installs on Linux, plan
+and apply can append the installation's own `bin` directory (`<prefix>/bin` for npm,
+`~/.bun/bin` for Bun) after the existing `PATH` entries. Only if that directory qualifies
+does the updater also consider the directory of the Node executable running `ocx`.
+Both directories must pass the same checks. A directory is used only when every part of
+its path, and every link followed to reach it or the `npm`, `node` and `bun` in it, is
+owned by you or root and no other user can change it. Its resolved directory name must also fit
+into a single PATH entry. Linux directories containing a colon are skipped.
+
+For both npm and Bun installs, plan and apply use `npm view` to resolve the target, even
+with `--version`. Apply uses `bun` to install a Bun update. If the installation's `bin`
+directory is skipped, put `npm` on the caller's `PATH` and, for a Bun install, `bun` too.
+If `npm` starts with `#!/usr/bin/env node`, `node` must be available on the resulting `PATH`.
+If only the Node directory is skipped, make sure another directory on that `PATH` supplies `node`.
+
+pnpm installs, and every install on macOS
+(where access control lists can grant write access the file mode does not show) and Windows,
+still need the package manager on `PATH`.
+
+Compiled standalone installs, including the Windows MSI Desktop bundle, are updated through **Check for Updates…** in OpenCodex Desktop, by `ocx update --desktop` on a Windows Desktop installation (below), or by reinstalling the standalone binary from [GitHub Releases](https://github.com/lidge-jun/opencodex/releases). `ocx system update check` reports `installer: "standalone"`, `canUpdate: false`, and `reason: "standalone_install"` with that guidance. `ocx update` without `--desktop` exits unsuccessfully with the same hint; it does not run a package-manager update for the compiled executable. When a Debian package owns the executable (the Linux desktop package's `/usr/bin/ocx`), both name the package update instead (above). A genuine source checkout still reports `installer: "source"` and `reason: "source_checkout"`.
+
+If your host already uses an external updater, such as a systemd timer that deploys
+and switches versioned source trees under `/opt/opencodex/releases/`, set
+`OCX_MANAGED_RELEASE=1` in the proxy service environment and start the proxy through
+the `ocx` Node launcher from the active release. For example, configure the service
+to run `node /opt/opencodex/current/bin/ocx.mjs start` and have the updater restart
+the service after switching the `current` link. The launcher captures the setting
+before Bun starts. A project `.env` cannot enable this mode.
+The host operator supplies the updater and its release directories. The directory
+name alone does not enable this mode, and the environment variable does not install
+or schedule an updater.
+
+The dashboard and `ocx system update check` can then compare the installed version
+with the selected npm channel. A successful lookup reports
+`installer: "source"`, `canUpdate: false`, and `reason: "managed_release"`
+without a `git pull` hint. If npm cannot supply the latest version, the check
+reports `reason: "latest_unavailable"` and the dashboard offers a retry.
+
+#### Headless Windows Desktop update
+
+```bash
+ocx update --desktop [--check] [--json]
+```
+
+Run this with the Windows Desktop installation's own `ocx.exe` (the one beside
+`opencodex-desktop.exe`), from an elevated terminal or SSH session signed in as the account that
+runs the proxy. The command finds the proxy through that account's OpenCodex home: a service, a
+SYSTEM scheduled task or another administrator account has a different home, does not find it,
+and would install the update but leave the old proxy serving. Any other `ocx`
+exits 64 without changing anything. It reads the release feed the app's updater uses and, when
+a newer version is published:
+
+1. downloads the Windows MSI from the exact GitHub release asset over HTTPS (at most three
+   redirects to GitHub's release-asset hosts, a 1 GiB cap, and connect, idle and total
+   deadlines), sending no credentials;
+2. verifies it with the app updater's embedded public key, refusing a bad or missing signature,
+   a signature for another version or platform, or a file that is not an MSI. It saves the MSI
+   and its log in a new folder (from an elevated session, under `%SystemRoot%\Temp` with access
+   for SYSTEM and Administrators only, so no program without those rights can replace the file
+   before the installer opens it) and verifies the saved copy again;
+3. renames its own running `ocx.exe` aside within the installation folder and puts a copy back
+   under the installed name, so the installer does not have to close the command that started it
+   and an interrupted command leaves nothing to put back (Windows Installer finishes or rolls back
+   on its own), runs
+   `msiexec /i <msi> /qn /norestart /l*v <log>` and waits for its exit code (0 and 3010 are
+   success; 3010 means Windows must restart to replace files that were in use). After a failed
+   install the folder keeps the previous `ocx.exe` and the log; an installer still running after
+   15 minutes is left alone with its staging folder;
+4. checks that the installed `ocx.exe` reports the new version, and only then schedules the
+   moved file for deletion at the next restart (each run also removes earlier leftovers);
+5. restarts the proxy that still serves the old version through its own in-place restart, so
+   Desktop, the service, or the detached proxy starts the installed executable, and waits until
+   the new version answers `/healthz`. A connected client proxy keeps itself through that
+   restart: when its background service owns it, the installed `ocx service restart` replaces it;
+   when the check proves this installation's OpenCodex Desktop runs exactly that proxy, the
+   installed `ocx stop --json` stops it, as the app's own updater does, and the app starts the new
+   version after a few seconds.
+
+A proxy whose executable is not this installation's `ocx.exe`, one this home cannot attest,
+or one newer than the installation is never stopped. When no proxy for this home was found, none is
+started (`installed-stopped`). With nothing newer published, the command still restarts an old proxy left behind by an
+earlier MSI install. `--check` reports the published, installed and serving versions without
+downloading or restarting anything.
+
+Exit codes: 0 updated, already current, or installed when no proxy for this home was found; 1 nothing was
+installed (refused signature, download failure, or a Windows Installer failure, whose log path
+is printed); 2 installed, but the old proxy is still serving or Windows must restart first;
+3 the installer did not finish within 15 minutes, or reported success without installing the
+new version; 64 invalid usage or not a Windows Desktop installation. `--json` prints one
+`ocx.desktop.headless-update/1` object with `outcome`, `exitCode`, `installedVersion`,
+`targetVersion`, `runtime`, `installer`, `reason` and `message`.
+
+When `ocx status` on a Windows Desktop installation sees an installed version newer than the
+running proxy, its version warning names both versions and prints this command.
 
 When OpenCodex is installed through mise, this command exits unsuccessfully before stopping the proxy or changing package files and shows `mise upgrade <tool>`, using the verified local mise alias. Update checks remain available and report the installation as externally managed. An unreadable or inconsistent mise ownership record fails closed without guessing a tool name, and `--tag preview` never changes mise's configured selection.
 
@@ -1289,6 +1601,8 @@ When a stopped listener's literal IP address drops the liveness dial instead of 
 (for example on a tailnet), the updater briefly tries binding that same address and port.
 A successful bind confirms absence at that instant; a failed bind or an inconclusive hostname
 probe still prevents the update.
+
+Preview versions are named `X.Y.Z-preview.<date>` or `X.Y.Z-preview.<date>.<attempt>`, for example `2.100.6-preview.20261119.1`; the attempt numbers the publications of that date. On the preview channel, previews are ordered by base version, then date, then attempt, and a version without an attempt counts as attempt 0. On either channel a stable release is offered to a preview install only when its base version is higher than the preview's, and the stable channel never offers a preview. These rules govern update checks, notifications and the dashboard's update offer. `ocx update` itself installs the version its selected tag points to whenever that differs from the installed version, so `ocx update --tag latest` on a preview install moves to the current stable release even when its base version is not higher.
 
 On Windows, Scoop's default `nodejs` and `nodejs-lts` `npm` installations can be used
 from the user home directory when their `current` junction stays inside the Node app
@@ -1374,6 +1688,46 @@ version; a Windows Child that old reports the version it sent over the link. The
 
 Lightweight `ocx-child` Child hosts run `ocx-child sync [--expect-link <id>] [--json]`, `ocx-child status [--json]` (while `ocx link status --json` remains on the Home), and `ocx-child disconnect` / `ocx-child detach`: on an attached `ocx-child` host (which runs without a system service manager), a successful `ocx-child sync` starts `ocx-child serve` if no relay is running even when settings are unchanged, rolls it over when `runtimeStartedAt < lastApplyAt`, and posts a best-effort parity report on non-stale syncs. `ocx-child sync` accepts `--restart-codex` / `--restart-app-server-only` for flag compatibility without restarting Codex processes (restart the Codex desktop app and long-lived `app-server` processes separately if needed), and `ocx-child disconnect` / `ocx-child detach` restores `~/.codex` files offline and stops `ocx-child serve` with zero background daemon left running. Only one `ocx-child` install may manage a given `CODEX_HOME` at a time: lifecycle commands lock `CODEX_HOME/.ocx-child.lock` (kept permanently) and record the owning `OPENCODEX_HOME` in `CODEX_HOME/.ocx-child-owner.json` until `ocx-child detach` completes, so an `ocx-child attach` or `sync` from a different `OPENCODEX_HOME` sharing that `CODEX_HOME` exits nonzero without changing any file and names the owning home to detach first.
 
+## Child operations from the Home
+
+```text
+ocx link update (--link-id <id> | --all) --yes [--no-wait] [--json]
+ocx link sync (--link-id <id> | --all) [--no-wait] [--json]
+ocx link sync --link-id <id> (--restart-app-server-only | --restart-codex --yes) [--no-wait] [--json]
+ocx link restart-codex --link-id <id> [--scope app-server|codex] --yes [--no-wait] [--json]
+```
+
+These commands start one job on the Home for Home-initiated Children and print it as an `ocx.link.child-job/1` document: `{schema, jobId, op, trigger, restart, state, createdAt, finishedAt, items}`. Each item carries `linkId`, `alias`, `state`, `reason`, `startedAt` and `finishedAt`, and where they apply `hint`, `fromVersion`, `toVersion`, `sync` (`{state, reason}`) and `restart` (`{requested, outcome}`, where `outcome` is `requested`, `unsupported`, `not-run` or `skipped`). What each command runs on the Child, the version floors and the Windows and `ocx-child` limits are in [Operating Children from the Home](/guides/remote-link/#operating-children-from-the-home). A restart names exactly one link; `update`, `restart-codex` and `--restart-codex` need `--yes`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | every item `succeeded` or is `up-to-date`, and every requested restart went out; with `--no-wait`, the job was accepted and may still be running (read it again for the result) |
+| 6 | an item is `busy`, `offline`, `refused`, `owner-action` or `unsupported`, or succeeded with a reason such as `restart-skipped:link-active` or `post-update-sync-failed` |
+| 1 | an item `failed` or is `uncertain`, an item state this CLI does not know, the job did not finish within its wait, or a Home not bound to loopback |
+| 2 | invalid arguments, for example a restart with `--all` or `update` without `--yes` |
+| 4 | an unknown link, or a Home without Child operations |
+| 5 | another operation holds the link, the only link named was started from the Child, the Home has no links, or the command ran on a Child; the error message names which |
+
+The wait does not count time an item spends queued behind another job. Removing a link while a job holds it answers `409 link_operation_in_progress`.
+
+## Child policy from the Home
+
+```text
+ocx link policy [--updates off|notify|auto-when-idle] [--catalog-fanout auto|manual] [--child-codex-restart never|app-server-when-idle] [--idle-after-minutes <1-60>] [--json]
+```
+
+`ocx link policy` starts no job and prints no `ocx.link.child-job/1` document. It reads the Home's Child policy and, with flags, changes only the settings named: `--catalog-fanout auto|manual`, `--child-codex-restart never|app-server-when-idle`, `--updates off|notify|auto-when-idle` and `--idle-after-minutes <1-60>`. It prints one line per setting, or `{policy, warning}` with `--json`; `warning` is `policy-file-invalid` when the file is damaged, and automatic catalog fan-out and updates stay off; a save keeps every setting it does not name off, so pass `--catalog-fanout auto` and an `--updates` mode to turn them back on. Catalog fan-out is on by default: after a Home catalog change the Home syncs eligible Children over SSH on its own. See [Automatic catalog fan-out and the Child policy](/guides/remote-link/#automatic-catalog-fan-out-and-the-child-policy). Exit codes: 0 on success, 2 for invalid arguments, 4 for a Home without this command, 5 for a conflict answer (`runtime_role_client` from a runtime that is a Child), and 1 for a Home not bound to loopback, an invalid answer, or a run on a Remote Link Child, which refuses the request before sending it.
+
+## Remote Link SSH capture
+
+```text
+ocx link capture start [--minutes <1-60>] [--json]
+ocx link capture stop [--json]
+ocx link capture status [--json]
+```
+
+These commands manage a short local window, 15 minutes by default and 60 at most, in which this machine's Remote Link tunnels run SSH with `LogLevel=DEBUG1` and store a sanitized copy of what SSH reports under `<OPENCODEX_HOME>/link/ssh-capture/`. They run on a Home or a Child, need no running proxy or admin token, and print the capture status: `{enabled, logLevel, startedAt, expiresAt, directory, retentionHours, maxMinutes, maxFileBytes, files, removed}`. `stop` ends the window and keeps the files; `status` and `start` delete files 72 hours after their last write and report how many they removed. What is stored and how it is redacted is in [Capture SSH diagnostics](/guides/remote-link/#capture-ssh-diagnostics). Invalid arguments exit 2.
+
 ## Remote Link Child attestations
 
 A peer that sends work through a Remote Link Child can check two more facts in the Child's
@@ -1396,6 +1750,11 @@ is one of `auth`, `hostkey`, `forward`, `remote_forward_conflict`, `timeout`, `n
 empty after a Home restart. `GET /api/link/status` includes the field only when asked with
 `?diagnostics=1`, because an older `ocx link status` rejects fields it does not know.
 
+That history survives a restart only in the bounded diagnostics file.
+`ocx link diagnostics [--limit <n>] [--since <iso-time|epoch-ms>] [--json]` reads it on the
+computer that wrote it, Home or Child, without a running proxy and without writing anything; see
+[Remote Link](/guides/remote-link/#retryable-503-diagnostics).
+
 After `ocx sync` applies the Home's settings on a Child, it restarts the Child's client runtime when
 that runtime started before `lastApplyAt`, using the same restart as `ocx restart`. A runtime that
 already started after the apply is left alone, on a full `ocx` Child nothing is started when no client runtime is
@@ -1417,8 +1776,59 @@ ocx link revoke --link-id lnk_0123456789abcdef --force --yes --json
 A forced success returns `{linkId,remoteCleanup:"skipped",recovery}`. Idempotent
 link-not-found instead reports `remoteCleanup:"unverified"`. Both can exit 0;
 these facts derive from CLI intent, not a server cleanup report. Neither means
-remote disconnect was attempted or confirmed. Follow the recovery instruction,
-`ocx disconnect` on the remote client, when that action is authorized.
+remote disconnect was attempted or confirmed. Follow the recovery instruction when
+that action is authorized: on a full Child, run `ocx disconnect --expect-link <id>`
+there, which acts only while the machine is connected to this link. An OpenCodex
+older than that flag refuses it as a usage error before it acts on the link; then
+run `ocx disconnect` only if `ocx connect status --json` shows this link's id or no
+connection, right after that check (an enrollment that lands between the two
+commands would be removed), and leave it if it shows another link, a hub or
+another Home, or its state cannot be read. A lightweight Child uses
+`ocx link recover` (below). A link saved before the Home recorded the Child type
+keeps no tombstone, so the instruction names both installs' link-bound commands.
+
+A forced revoke of a lightweight (`ocx-child`) Child that the Home reached over
+SSH leaves a tombstone on the Home naming the link, its alias and its pinned host
+key; the recovery instruction then names `ocx link recover`. Once that machine
+answers again, run:
+
+```bash
+ocx link recover --link-id lnk_0123456789abcdef --json
+```
+
+The Home connects over the link's alias with the host key it recorded (a changed
+key refuses with `host_key_changed` before connecting) and runs the planted
+binary's `disconnect --purge --expect-link <id>`. The Child restores its
+`~/.codex` files and removes the planted binary only when its records name that
+link and no other: its state and its ownership record both name it, or an
+interrupted detach or attach of that link left the ownership record naming it
+without the state (any attach rollback left, including one a detach stopped
+while restoring, may name no link or that link, never another). Success prints
+`{linkId,outcome:"clean",purged:true}` and removes the tombstone; `purged:false`
+means the Child restored its state but kept the planted binary because another
+OpenCodex home on that machine runs a relay from it, and the tombstone is removed
+too. `child_residual`
+(exit 5) means the Child keeps records this command does not restore, such as an
+ownership record written by an older `ocx-child` or an interrupted attach of
+another link, and nothing was changed. Do not run a plain `ocx-child detach`
+there: it would also restore and remove a link that interrupted attach left. For
+a machine that is gone or whose cleanup cannot be proven, a person on the Home
+can run `ocx link recover --forget --link-id <id> --yes`.
+`child_conflict` (exit 5) means the Child belongs to another link or OpenCodex
+home, and nothing was changed. `alias_linked` (exit 5) means another Home-initiated link still uses that
+alias, as its alias or one of its routes, so the machine may belong to that link: do not run
+`ocx-child detach` there. Leave that link: no status check on the machine can show it is stale,
+since an attach of it still in progress can show no link or an earlier one, and state that cannot be read
+shows none. The tombstone waits until that link is removed; then run recover again. Revoking that link (after
+settling any open operation on it) ends it and disconnects the machine if the machine runs it, so do that
+only if you mean to end that link. A person on the Home can instead forget the tombstone once the machine
+is confirmed clean or gone.
+`link_present` (exit 5) means the link itself still exists; revoke it instead (with `--purge` for a lightweight Child).
+`--operation-id` recovers a Child that an
+interrupted enrollment left behind; it needs the link operation journal and
+otherwise answers `operation_journal_unavailable`.
+Automation can discover support with `ocx capabilities --contracts --json`: the
+`contracts` array contains `link.recover/1`.
 
 ## Observe Remote Workspace from the Hub
 

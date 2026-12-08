@@ -53,6 +53,62 @@ describe("adapter reasoning and usage details", () => {
     ]);
   });
 
+  // #9306: some Chat Completions gateways report usage with Responses field names.
+  test("OpenAI-compatible non-streaming reads Responses-style usage aliases", async () => {
+    const adapter = createOpenAIChatAdapter(provider);
+    const events = await adapter.parseResponse?.(new Response(JSON.stringify({
+      choices: [{ message: { content: "OK" } }],
+      usage: {
+        input_tokens: 35,
+        output_tokens: 12,
+        total_tokens: 47,
+        input_tokens_details: { cached_tokens: 8 },
+        output_tokens_details: { reasoning_tokens: 4 },
+      },
+    })));
+
+    expect(events?.at(-1)).toEqual({
+      type: "done",
+      usage: { inputTokens: 35, outputTokens: 12, cachedInputTokens: 8, reasoningOutputTokens: 4 },
+    });
+  });
+
+  test("OpenAI-compatible streaming reads Responses-style usage from a terminal usage chunk", async () => {
+    const adapter = createOpenAIChatAdapter(provider);
+    const response = new Response([
+      "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n",
+      "data: {\"choices\":[],\"usage\":{\"input_tokens\":48,\"output_tokens\":384,\"total_tokens\":432}}\n\n",
+      "data: [DONE]\n\n",
+    ].join(""));
+
+    const events = [];
+    for await (const event of adapter.parseStream(response)) events.push(event);
+
+    expect(events.at(-1)).toEqual({ type: "done", usage: { inputTokens: 48, outputTokens: 384 } });
+  });
+
+  test("Chat Completions usage fields win over Responses aliases, zero included", async () => {
+    const adapter = createOpenAIChatAdapter(provider);
+    const events = await adapter.parseResponse?.(new Response(JSON.stringify({
+      choices: [{ message: { content: "OK" } }],
+      usage: {
+        prompt_tokens: 0,
+        completion_tokens: 7,
+        input_tokens: 99,
+        output_tokens: 99,
+        prompt_tokens_details: { cached_tokens: 0 },
+        input_tokens_details: { cached_tokens: 50 },
+        completion_tokens_details: { reasoning_tokens: 2 },
+        output_tokens_details: { reasoning_tokens: 60 },
+      },
+    })));
+
+    expect(events?.at(-1)).toEqual({
+      type: "done",
+      usage: { inputTokens: 0, outputTokens: 7, cachedInputTokens: 0, reasoningOutputTokens: 2 },
+    });
+  });
+
   test("OpenAI-compatible non-OpenAI providers receive the tool catalog nudge", async () => {
     const adapter = createOpenAIChatAdapter(provider);
     const request = await adapter.buildRequest({
@@ -177,6 +233,45 @@ describe("adapter reasoning and usage details", () => {
       text: "stable project instructions",
       cache_control: { type: "ephemeral", ttl: "1h" },
     });
+  });
+
+  test("Anthropic OAuth opt-in caches caller instructions at the start of the first user turn", async () => {
+    const adapter = createAnthropicAdapter({
+      ...provider,
+      adapter: "anthropic",
+      authMode: "oauth",
+      anthropicOAuthUserInstructions: true,
+      baseUrl: "https://api.anthropic.com",
+    });
+    const request = await adapter.buildRequest({
+      modelId: "claude-opus-4-1",
+      context: {
+        systemPrompt: ["stable project instructions"],
+        messages: [{ role: "user", content: "hi" }],
+      },
+      stream: true,
+      options: {},
+    });
+    const body = JSON.parse(request.body) as {
+      system: Record<string, unknown>[];
+      messages: { content: Record<string, unknown>[] }[];
+      cache_control?: unknown;
+    };
+
+    expect(body.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(body.system).toHaveLength(1);
+    expect(body.system[0]).toMatchObject({ type: "text" });
+    expect(body.system[0].cache_control).toBeUndefined();
+    // The relocated caller prompt keeps the explicit breakpoint so independent requests can
+    // reuse the same prefix even when their first user content differs.
+    expect(body.messages[0].content).toEqual([
+      {
+        type: "text",
+        text: "stable project instructions",
+        cache_control: { type: "ephemeral", ttl: "1h" },
+      },
+      { type: "text", text: "hi" },
+    ]);
   });
 
   test("Anthropic requests mark the final tool definition as cacheable", async () => {
@@ -307,7 +402,8 @@ describe("adapter reasoning and usage details", () => {
 
     expect(events?.at(-1)).toEqual({
       type: "done",
-      usage: { inputTokens: 13, outputTokens: 5, cachedInputTokens: 3, reasoningOutputTokens: 2 },
+      // Output includes thinking: candidates 5 + thoughts 2 (Google bills thinking as output).
+      usage: { inputTokens: 13, outputTokens: 7, cachedInputTokens: 3, reasoningOutputTokens: 2 },
     });
   });
 });

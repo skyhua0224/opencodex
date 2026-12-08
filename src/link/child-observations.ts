@@ -41,6 +41,8 @@ export interface ChildObservation {
   /** An update whose result is unknown. A record carrying desktopRequestId is cleared only by the Desktop route's
    *  status reconciliation or by expiry, never by a sync. */
   pendingUpdateRecovery: { target: string; since: string; until: string; desktopRequestId?: string } | null;
+  /** The platform the plan probe ran on (#9172). Absent on observations recorded before it or not taken from a plan. */
+  platform?: "posix" | "windows";
 }
 /** Fields an operation or the Home owns; a fresh observe never overwrites them. Missing in an older file ⇒ null. */
 export const CARRIED_OBSERVATION_FIELDS = ["catalogPulledAt", "catalogPulledEtag", "catalogSyncedEtag", "lastOperation",
@@ -52,7 +54,8 @@ export interface ChildObservationsFile {
 }
 
 const LINK_ID = /^lnk_[0-9a-f]{16}$/;
-const REASON = /^[a-z][a-z0-9:-]{0,79}$/;
+// Underscores: the sync classifier's reasons carry the Child's own mismatch token (child-link-mismatch:other_link).
+const REASON = /^[a-z][a-z0-9:_-]{0,79}$/;
 const STATE = /^[a-z][a-z0-9-]{0,63}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const SOURCES: ReadonlySet<string> = new Set(["plan", "inspect", "peer"]);
@@ -106,6 +109,7 @@ function observation(value: unknown): ChildObservation {
     autoUpdateAttempts: nullable(value.autoUpdateAttempts, attempts),
     updateInFlight: nullable(value.updateInFlight, item => typeof item === "boolean" ? item : drop()),
     pendingUpdateRecovery: nullable(value.pendingUpdateRecovery, recovery),
+    ...(value.platform === "posix" || value.platform === "windows" ? { platform: value.platform } : {}),
   };
 }
 function homeCatalog(value: unknown): ChildObservationsFile["homeCatalog"] {

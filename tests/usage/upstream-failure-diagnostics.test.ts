@@ -18,7 +18,7 @@ import { INCOMPLETE_RETRY_MS, configuredCredentials } from "../../src/server/con
 import { setProviderKeychainEntryFactoryForTests } from "../../src/providers/api-key-resolve";
 import { classifyCodexUpstreamOutcome } from "../../src/codex/routing/cooldown-math";
 import { httpStatusFromTerminalError } from "../../src/lib/errors";
-import { addFinalRequestLog, httpStatusForRequestLogTerminal, inspectResponseLogJson, noteUpstreamRequestId, type RequestLogContext, type RequestLogEntry } from "../../src/server/request-log";
+import { addFinalRequestLog, httpStatusForRequestLogTerminal, inspectResponseLogJson, inspectResponseLogSsePayload, noteUpstreamRequestId, type RequestLogContext, type RequestLogEntry } from "../../src/server/request-log";
 
 function context(): RequestLogContext {
   return { model: "fixture-model", provider: "openai" };
@@ -45,6 +45,50 @@ test("upstream failures record the error code and request id without the body", 
   // Service logs persist: only closed-vocabulary values are printed, never an upstream request id.
   expect(warnings.some(line => line.includes("type=server_error"))).toBe(true);
   expect(warnings.join("\n")).not.toContain("req_abc123");
+});
+
+test("upstream failure warning includes provider, model, and valid account label", () => {
+  const log: RequestLogContext = { model: "grok-4.7", provider: "xai", accountLogLabel: "o1a2b3c" };
+  const warnings: string[] = [];
+  const warn = console.warn;
+  console.warn = ((line: string) => { warnings.push(String(line)); }) as typeof console.warn;
+  try {
+    inspectResponseLogJson(log, JSON.stringify({
+      error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "rate limited" },
+    }));
+  } finally {
+    console.warn = warn;
+  }
+  const line = warnings.find(w => w.includes("[opencodex] upstream failure")) ?? "";
+  expect(line).toContain("provider=xai");
+  expect(line).toContain("model=grok-4.7");
+  expect(line).toContain("account=o1a2b3c");
+});
+
+
+test.each([
+  { model: "model\ninjected", provider: "bad\nprovider" },
+  { model: "x".repeat(129), provider: "x".repeat(129) },
+  { model: "sk-" + "a".repeat(48), provider: "sk-" + "a".repeat(48) },
+])("unsafe warning identifiers are omitted", fields => {
+  const warnings: string[] = [];
+  const warn = console.warn;
+  console.warn = ((line: string) => { warnings.push(String(line)); }) as typeof console.warn;
+  try { inspectResponseLogJson(fields, JSON.stringify({ error: { type: "server_error" } })); }
+  finally { console.warn = warn; }
+  expect(warnings.length).toBeGreaterThan(0);
+  expect(warnings.join("\n")).not.toContain(" provider=");
+  expect(warnings.join("\n")).not.toContain(" model=");
+});
+
+test("upstream warning identifies a rewritten wire model and distinct selector", () => {
+  const log: RequestLogContext = { provider: "gateway", model: "alias", wireModel: "vendor/model" };
+  const warnings: string[] = [];
+  const warn = console.warn;
+  console.warn = ((line: string) => { warnings.push(String(line)); }) as typeof console.warn;
+  try { inspectResponseLogJson(log, JSON.stringify({ error: { type: "server_error" } })); }
+  finally { console.warn = warn; }
+  expect(warnings.join("\n")).toContain(" model=vendor/model selector=alias");
 });
 
 
@@ -795,6 +839,30 @@ describe("configured credential source", () => {
       if (previous === undefined) delete process.env[name];
       else process.env[name] = previous;
     }
+  });
+
+  test("typed bare verdict copy never keeps an unsent configured credential", () => {
+    const unsent = "cfg-unsent-" + randomBytes(12).toString("hex");
+    writeConfig({ providers: { p: { apiKey: unsent } } });
+    const typed = context();
+    inspectResponseLogSsePayload(typed, JSON.stringify({ error: { code: "mystery_code", message: "safe fixture copy" } }));
+    inspectResponseLogSsePayload(typed, JSON.stringify({ type: "error", code: "mystery_code", message: `echo ${unsent}` }));
+    expect(typed.upstreamError ?? "").not.toContain(unsent);
+  });
+
+  test("a configured credential longer than the copy bound is checked before the bound", () => {
+    const long = "cfg-long-" + "L".repeat(600) + randomBytes(8).toString("hex");
+    writeConfig({ providers: { q: { apiKey: long } } });
+    const bounded = context();
+    inspectResponseLogSsePayload(bounded, JSON.stringify({ error: { code: "mystery_code", message: long } }));
+    expect(bounded.upstreamError ?? "").not.toContain(long.slice(0, 64));
+  });
+
+  test("a request row never keeps an excerpt of an unsent configured credential", () => {
+    writeConfig({ providers: { p: { apiKey: "alphaSECRET987654321omega" } } });
+    const log = context();
+    inspectResponseLogSsePayload(log, JSON.stringify({ error: { code: "SECRET987654321", message: "echo SECRET987654321" } }));
+    expect(`${log.upstreamError ?? ""} ${log.upstreamErrorCode ?? ""}`).not.toContain("SECRET987654321");
   });
 
   test("an existing store with an unexpected shape is incomplete; a missing one is not", () => {

@@ -1,4 +1,6 @@
-import type { QuotaFailureCode } from "../../../../src/providers/quota-types";
+import type { QuotaFailureCode, QuotaUnknownReason } from "../../../../src/providers/quota-types";
+import type { AccountPauseEvidence } from "../../../../src/types/account-auto-pause";
+import type { OpenRouterProviderRouting } from "../../../../src/providers/openrouter-routing-contract";
 /**
  * provider-workspace/types.ts — shared view-model types for the Providers
  * workspace shell/rail/detail (WP080a). Data shapes only; no React.
@@ -52,6 +54,10 @@ export interface AccountQuotaReading {
   quota?: AccountQuota | null;
   quotaUnavailable?: boolean;
   quotaFailure?: QuotaFailureCode;
+  /** Why the balance is unknown (#8397). */
+  quotaUnknownReason?: QuotaUnknownReason;
+  /** When the server last read this balance, success or failure (epoch ms). */
+  quotaReadAt?: number;
   /** Client-owned enrichment state, never inferred from missing quota data. */
   quotaPending?: boolean;
 }
@@ -65,14 +71,19 @@ export type OAuthAccountRow = AccountQuotaReading & {
   active: boolean;
   expiresAt?: number;
   needsReauth?: boolean;
+  /** `verify_account`: upstream asked to verify the account rather than refusing the refresh token. */
+  needsReauthReason?: string;
   autoSelectable?: boolean;
   skipReason?: "needs_reauth" | "paused" | "suspended" | "cooldown" | "quota_exhausted";
   paused?: boolean;
   pauseDetails?: { reason: string; pausedAt: number };
+  pauseEvidence?: AccountPauseEvidence;
   autoSwitchThresholdOverride?: number | null;
   autoSwitchThreshold?: number;
   effectiveAutoSwitchThreshold?: number;
   plan?: string | null;
+  /** Anthropic: display-only name of the organization the grant serves. */
+  organizationName?: string;
   health?: { status: OAuthAccountHealthStatus; reason?: string; until?: string };
   healthLabel?: string;
   healthSummary?: string;
@@ -142,12 +153,18 @@ export type ProviderUpdatePatch = {
   allowPrivateNetwork?: boolean;
   preserveResponsesReasoningContent?: boolean;
   liveModels?: boolean;
+  transientRetryOn5xx?: { enabled?: boolean; attempts?: number; holdMaxMs?: number; overloadBackoff?: "extended" } | null;
   upstreamHttpVersion?: "auto" | "http1.1" | "h1" | "http2" | "h2" | null;
   requestPacing?: WorkspaceItem["requestPacing"] | null;
   /** Dedicated field: the API PATCHes it alone for the canonical `openai` provider. */
   codexAccountMode?: "direct" | "pool";
+  codexDaybreakModel?: string | null;
   /** Management-only write that atomically owns the two supported xAI Grok adapter rows. */
   xaiResponsesOptIn?: boolean;
+  /** Provider-wide OpenRouter routing preference; null clears it. */
+  openRouterRouting?: OpenRouterProviderRouting | null;
+  /** Merged per model: an entry replaces that model's rule, a null entry removes it. */
+  modelOpenRouterRouting?: Record<string, OpenRouterProviderRouting | null> | null;
 };
 
 export type ProviderUpdateResult = {

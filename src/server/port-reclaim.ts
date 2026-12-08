@@ -8,9 +8,12 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import { readFile, readdir, readlink } from "node:fs/promises";
+import { isIPv4 } from "node:net";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { verifyPidIdentity } from "../config/process-state";
 import { isProcessAlive, killProxy } from "../lib/process-control";
+import { resolveTrustedWindowsSystemDirectory } from "../lib/windows-elevation";
 import { isPortAvailable, type WaitForPortOptions } from "./ports";
 import { dropWindowsTcpRowsForLocalPort } from "./windows-tcp-drop";
 
@@ -360,6 +363,30 @@ export function scanListenPidsForAddress(port: number, address = "127.0.0.1"): L
   return { ok: true, pids: [...pids] };
 }
 
+/** Bind a stamp-less runtime to a unique listener at its recorded address and port. */
+export async function ownsLegacyStopBind(port: number, pid: number, address: string): Promise<boolean> {
+  const want = bareListenAddress(address);
+  const wildcard = want === "0.0.0.0" || want === "::";
+  if (process.platform === "linux" && wildcard) {
+    return (await inspectListener(port, pid, {}, want)).kind === "match";
+  }
+  try {
+    const scan = process.platform === "win32"
+      ? { ok: true as const, listeners: parseListenEntriesFromNetstat(execFileSync(
+        join(resolveTrustedWindowsSystemDirectory(), "netstat.exe"), ["-ano"], {
+          encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: OWNER_LOOKUP_TIMEOUT_MS,
+          maxBuffer: MAX_PROC_NET_BYTES, windowsHide: true,
+        }), port) }
+      : scanListenEntries(port);
+    if (!scan.ok) return false;
+    const pids = new Set(scan.listeners.filter(entry => entry.address === want || (wildcard && entry.address === "*"))
+      .map(entry => entry.pid));
+    return pids.size === 1 && pids.has(pid);
+  } catch {
+    return false;
+  }
+}
+
 /** Best-effort PIDs currently LISTENing on `port`. Empty on probe failure. */
 export function listListenPids(port: number): number[] {
   const scan = scanListenPids(port);
@@ -373,12 +400,21 @@ const MAX_PROCESS_FDS = 4_096;
 
 /** The exact IPv4 listener the Child relay contacts; ::1 and wildcard binds are not proof. */
 export function parseProcLoopbackListenInodes(tcp: string, tcp6: string, port: number): string[] {
+  return parseProcListenInodes(tcp, tcp6, port, "127.0.0.1");
+}
+
+type ProcBind = "127.0.0.1" | "0.0.0.0" | "::";
+
+function parseProcListenInodes(tcp: string, tcp6: string, port: number, bind: ProcBind): string[] {
   const wantedPort = port.toString(16).toUpperCase().padStart(4, "0");
   const inodes = new Set<string>();
+  // Linux reports IPv4-mapped addresses in native word order.
   for (const [content, wantedAddress] of [
-    [tcp, "0100007F"],
-    [tcp6, "0000000000000000FFFF00000100007F"], // ::ffff:127.0.0.1 in proc word order
+    [tcp, bind === "127.0.0.1" ? "0100007F" : bind === "0.0.0.0" ? "00000000" : ""],
+    [tcp6, bind === "127.0.0.1" ? "0000000000000000FFFF00000100007F"
+      : bind === "::" ? "00000000000000000000000000000000" : ""],
   ] as const) {
+    if (!wantedAddress) continue;
     for (const line of content.split(/\r?\n/).slice(1)) {
       const fields = line.trim().split(/\s+/);
       const [address, hexPort] = (fields[1] ?? "").toUpperCase().split(":");
@@ -412,6 +448,82 @@ async function runOwnerLookup(file: string, args: string[], timeoutMs: number): 
   return stdout;
 }
 
+// Apple network_cmds' single -v format (print_socket_stats_data). These complete
+// kernel statistics delimit a named owner even when the command name contains whitespace.
+const DARWIN_OWNER_STATS_HEADER = "state options gencnt flags flags1 usecnt rtncnt fltrs";
+const DARWIN_OWNER_STATS = /^[0-9a-f]{5,8} [0-9a-f]{8} [0-9a-f]{16} [0-9a-f]{8} [0-9a-f]{8} -?\d+ -?\d+ [0-9a-f]{6,8}$/i;
+const DARWIN_SHORT_OWNER_STATS = /^(?:0x[0-9a-f]{4,8} 0x[0-9a-f]{8}|[0-9a-f]{5,8} [0-9a-f]{8})$/i;
+const DARWIN_TCP_STATES = new Set(["CLOSED", "LISTEN", "SYN_SENT", "SYN_RCVD", "ESTABLISHED", "CLOSE_WAIT",
+  "FIN_WAIT_1", "CLOSING", "LAST_ACK", "FIN_WAIT_2", "TIME_WAIT"]);
+
+function hasDarwinEndpoint(field: string): boolean {
+  // netstat may abbreviate the host portion of an IPv6 address. The port suffix is still printed in full.
+  const dot = field.lastIndexOf(".");
+  if (dot <= 0) return false;
+  const host = field.slice(0, dot);
+  const port = field.slice(dot + 1);
+  const zone = host.indexOf("%");
+  const address = zone < 0 ? host : host.slice(0, zone);
+  return (host === "*" || isIPv4(host) || (address.includes(":") && /^[\da-f:.]+$/i.test(address)))
+    && (port === "*" || (/^\d{1,5}$/.test(port) && Number(port) <= 65535));
+}
+
+/**
+ * Owners of the exact `127.0.0.1:port` (or IPv4-mapped) LISTEN socket in macOS
+ * `netstat -anv -p tcp`, or null when the table cannot prove ownership (#9272).
+ *
+ * The kernel table replaces `lsof`, which stalls on filesystem metadata while a removable
+ * volume is busy and pushed the tunnel-owner check past its deadline. The owner column is
+ * found by header (`process:pid` on current macOS, `pid` on older releases) and read by
+ * counting the fixed trailing columns from the end, because process names may contain
+ * spaces. Every row must be complete before a matching owner or an absent listener can be reported.
+ */
+export function parseDarwinIpv4LoopbackListenPids(output: string, port: number): number[] | null {
+  if (!output.endsWith("\n")) return null;
+  const lines = output.split(/\r?\n/);
+  const headerIndex = lines.findIndex(line => /^\s*Proto\s/.test(line));
+  if (headerIndex < 0) return null;
+  const preamble = lines.slice(0, headerIndex).join("\n").trim();
+  if (preamble && preamble !== "Active Internet connections (including servers)") return null;
+  const header = lines[headerIndex]!.replace("Local Address", "Local_Address")
+    .replace("Foreign Address", "Foreign_Address").trim().split(/\s+/);
+  const ownerColumn = header.findIndex(name => name === "process:pid" || name === "pid");
+  if (ownerColumn < 0 || header.slice(0, 6).join(" ") !== "Proto Recv-Q Send-Q Local_Address Foreign_Address (state)") return null;
+  const plainPid = header[ownerColumn] === "pid";
+  const counters = header.slice(6, ownerColumn).join(" ");
+  if (counters !== "rhiwat shiwat" && counters !== "rxbytes txbytes rhiwat shiwat") return null;
+  // Older numeric layouts label the use count "usscnt" in the heading.
+  const statsFields = header.slice(ownerColumn + 1);
+  const statsHeader = (plainPid ? statsFields.map(name => name === "usscnt" ? "usecnt" : name) : statsFields).join(" ");
+  const shortStats = plainPid && statsHeader === "epid state options";
+  const extendedHeader = plainPid ? `epid ${DARWIN_OWNER_STATS_HEADER}` : DARWIN_OWNER_STATS_HEADER;
+  if (!shortStats && statsHeader !== extendedHeader) return null;
+  const trailing = header.length - 1 - ownerColumn;
+  const wanted = new Set([`127.0.0.1.${port}`, `::ffff:127.0.0.1.${port}`]);
+  const pids = new Set<number>();
+  for (const line of lines.slice(headerIndex + 1)) {
+    const row = line.trim();
+    if (!row) continue;
+    const fields = row.split(/[ \t]+/);
+    if (!/^tcp(?:4|6|46)?$/.test(fields[0]!) || fields.length < header.length
+      || !/^\d+$/.test(fields[1]!) || !/^\d+$/.test(fields[2]!)
+      || !hasDarwinEndpoint(fields[3]!) || !hasDarwinEndpoint(fields[4]!)
+      || (!DARWIN_TCP_STATES.has(fields[5]!) && !/^-?\d+$/.test(fields[5]!))
+      || !fields.slice(6, ownerColumn).every(field => /^\d+$/.test(field))) return null;
+    const last = fields.length - 1 - trailing;
+    if (plainPid && (last !== ownerColumn || !/^\d+$/.test(fields[last + 1]!))) return null;
+    const stats = fields.slice(last + (plainPid ? 2 : 1)).join(" ");
+    if (!(shortStats ? DARWIN_SHORT_OWNER_STATS : DARWIN_OWNER_STATS).test(stats)) return null;
+    const owner = fields[last]!;
+    const pid = Number((plainPid ? /^(\d+)$/ : /:(\d+)$/).exec(owner)?.[1]);
+    if (!Number.isSafeInteger(pid)) return null;
+    if (!wanted.has(fields[3]!.toLowerCase()) || fields[5] !== "LISTEN") continue;
+    if (pid < 1) return null;
+    pids.add(pid);
+  }
+  return [...pids];
+}
+
 export type LoopbackOwnerLookupResult = {
   kind: "match" | "mismatch" | "lookup_error" | "deadline";
   elapsedMs: number;
@@ -432,10 +544,19 @@ export interface LoopbackOwnerLookupIo {
  * Only match proves the expected PID; mismatch, inspection failure and timeout remain distinct.
  * elapsedMs uses a monotonic clock by default, and no raw OS output is returned.
  */
-export async function inspectIpv4LoopbackListener(
+export function inspectIpv4LoopbackListener(
   port: number,
   expectedPid: number,
   io: LoopbackOwnerLookupIo = {},
+): Promise<LoopbackOwnerLookupResult> {
+  return inspectListener(port, expectedPid, io, "127.0.0.1");
+}
+
+async function inspectListener(
+  port: number,
+  expectedPid: number,
+  io: LoopbackOwnerLookupIo,
+  procBind: ProcBind,
 ): Promise<LoopbackOwnerLookupResult> {
   const now = io.nowMs ?? (() => performance.now());
   const startedAt = now();
@@ -453,7 +574,7 @@ export async function inspectIpv4LoopbackListener(
         throw error;
       });
       if (tcp.length > MAX_PROC_NET_BYTES || tcp6.length > MAX_PROC_NET_BYTES) return false;
-      const inodes = parseProcLoopbackListenInodes(tcp, tcp6, port);
+      const inodes = parseProcListenInodes(tcp, tcp6, port, procBind);
       if (inodes.length !== 1) return false;
       const fdDir = `/proc/${expectedPid}/fd`;
       const fds = await (io.listFds ?? readdir)(fdDir);
@@ -468,9 +589,10 @@ export async function inspectIpv4LoopbackListener(
     }
     const run = io.run ?? runOwnerLookup;
     if (platform === "darwin") {
-      const stdout = await run("/usr/sbin/lsof", ["-nP", "-a", `-iTCP@127.0.0.1:${port}`, "-sTCP:LISTEN", "-t"], OWNER_LOOKUP_TIMEOUT_MS);
-      const pids = new Set(stdout.split(/\r?\n/).map(line => Number(line.trim())).filter(pid => Number.isSafeInteger(pid) && pid > 0));
-      return pids.size === 1 && pids.has(expectedPid);
+      const stdout = await run("/usr/sbin/netstat", ["-anv", "-p", "tcp"], OWNER_LOOKUP_TIMEOUT_MS);
+      const pids = parseDarwinIpv4LoopbackListenPids(stdout, port);
+      if (pids === null) throw new Error("unrecognized netstat TCP table");
+      return pids.length === 1 && pids[0] === expectedPid;
     }
     if (platform === "win32") {
       const netstat = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\netstat.exe`;
@@ -493,11 +615,8 @@ export async function inspectIpv4LoopbackListener(
     matches => matches ? "match" as const : "mismatch" as const,
     error => {
       const failure = error as {
-        killed?: boolean; signal?: string | null; code?: unknown; stdout?: unknown; stderr?: unknown;
+        killed?: boolean; signal?: string | null; code?: unknown;
       } | null;
-      // lsof exits 1 with no output when no socket matches its selectors.
-      if (platform === "darwin" && failure?.code === 1 && !failure.killed
-        && failure.signal == null && failure.stdout === "" && failure.stderr === "") return "mismatch" as const;
       // execFile's timeout kills with SIGTERM; other spawn/exit/buffer errors are lookup failures.
       return failure?.killed === true && failure.signal === "SIGTERM" && failure.code === null
         ? "deadline" as const : "lookup_error" as const;

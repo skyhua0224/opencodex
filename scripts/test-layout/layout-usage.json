@@ -1,6 +1,10 @@
 {
+  "usage-cost-antigravity-gemini4.test.ts": "usage",
   "usage-client-attribution.test.ts": "usage",
+  "usage-credit-ledger-regressions.test.ts": "usage",
+  "usage-provider-credit-price.test.ts": "usage",
   "usage-filter-index.test.ts": "usage",
+  "usage-filter-paging.test.ts": "usage",
   "request-log.test.ts": "usage",
   "request-log-normalization.test.ts": "usage",
   "request-log-error-detail.test.ts": "usage",
@@ -17,6 +21,7 @@
   "client-retry-after-sites.test.ts": "server",
   "upstream-error-detail-boundaries.test.ts": "server",
   "request-log-identity-bounds.test.ts": "usage",
+  "request-log-anthropic-account-tag.test.ts": "usage",
   "safe-response-headers.test.ts": "server",
   "turn-state-handles.test.ts": "server",
   "turn-state-handles-e2e.test.ts": "server",

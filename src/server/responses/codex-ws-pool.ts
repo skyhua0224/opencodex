@@ -1,3 +1,4 @@
+import { codexWsIncrementalUploadEnabled, CODEX_WS_INCREMENTAL_IDLE_MS, CODEX_WS_INCREMENTAL_MAX_AGE_MS } from "./codex-ws-incremental";
 import { createHmac, randomBytes } from "node:crypto";
 import { codexWsReuseAcrossTurnsEnabled } from "../../config/codex-ws-reuse-setting";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -12,7 +13,7 @@ export const CODEX_WS_POOL_MAX_SESSIONS = 32;
 export const CODEX_WS_POOL_IDLE_MS = 30_000;
 export const CODEX_WS_POOL_MAX_AGE_MS = 5 * 60_000;
 export const CODEX_WS_POOL_WAIT_MS = 750;
-/** Retained sockets per account+thread while cross-turn reuse is on. */
+/** Retained sockets per scope while cross-turn reuse is on. */
 export const CODEX_WS_POOL_SCOPE_LIMIT = 2;
 const CODEX_WS_POOL_WAIT_DEPTH = 2;
 /**
@@ -230,12 +231,17 @@ function digest(input: unknown): string {
   return createHmac("sha256", processKey).update(JSON.stringify(input)).digest("hex");
 }
 
-/** Identity comes from the selected outgoing request, never a model label or caller hint. */
-export function codexWsReuseIdentity(url: string, headers: Record<string, string>, frameText: string, proxy?: string, dialUrl?: string): CodexWsReuseIdentity | null {
+/**
+ * Identity comes from the selected outgoing request, never a model label or caller hint.
+ * `caller` is the trusted admitted caller and `providerName` is the selected route, so two
+ * callers or two named providers never share or retire each other's sockets.
+ */
+export function codexWsReuseIdentity(url: string, headers: Record<string, string>, frameText: string, proxy?: string,
+  dialUrl?: string, caller?: string, providerName?: string): CodexWsReuseIdentity | null {
   // Every refusal below is named for the debug ledger: "the pool never sees this traffic" is
   // otherwise indistinguishable from "the pool saw it and the key changed".
   const refuse = (reason: string): null => { noteIdentityDebug({ reason }); return null; };
-  if (url !== CODEX_RESPONSES_HTTP_URL) return refuse("not-canonical");
+  if (url !== CODEX_RESPONSES_HTTP_URL || (codexWsIncrementalUploadEnabled() && !caller)) return refuse("not-canonical");
   let body: unknown;
   try { body = JSON.parse(frameText); } catch { return refuse("unparsable-frame"); }
   if (!record(body) || !record(body.client_metadata)) return refuse("no-client-metadata");
@@ -274,7 +280,7 @@ export function codexWsReuseIdentity(url: string, headers: Record<string, string
   // what lets a reuse be classified as cross-turn, and it is what keeps the two lifecycles apart
   // when the feature is off or the breaker is open.
   const crossTurn = codexWsCrossTurnReuseEnabled();
-  const scope = crossTurn ? digest([url, account, thread]) : digest([url, account, thread, turn]);
+  const scope = digest([url, account, thread, caller ?? null, providerName ?? null, crossTurn ? null : turn]);
   const lite = metadata.ws_request_header_x_openai_internal_codex_responses_lite;
   if (lite !== undefined && lite !== "true" && lite !== "false") return refuse("bad-lite-flag");
   // `dialUrl` is the socket destination after plugin rewrites; absent means the canonical one.
@@ -335,7 +341,10 @@ export class CodexWsPool {
   private readonly waitMs: number;
   private readonly crossTurnIdleMs: number;
   private readonly crossTurnMaxAgeMs: number;
+  private readonly customIdle: boolean;
+  private readonly customAge: boolean;
   constructor(options: PoolOptions = {}) {
+    this.customIdle = options.idleMs !== undefined; this.customAge = options.maxAgeMs !== undefined;
     this.now = options.now ?? Date.now;
     this.maxSessions = options.maxSessions ?? CODEX_WS_POOL_MAX_SESSIONS;
     this.idleMs = options.idleMs ?? CODEX_WS_POOL_IDLE_MS;
@@ -349,8 +358,18 @@ export class CodexWsPool {
    * Retention windows follow the entry, not the pool: a socket opened for one turn keeps the
    * per-turn windows unless cross-turn reuse was on when it was opened. Flipping the feature (or
    * tripping its breaker) therefore never changes the lifetime of sockets that already exist.
+   *
+   * Incremental uploads own their retention windows because their state is the thing being kept
+   * warm. A pool caller that explicitly supplies a window is asking for that exact test or
+   * deployment lifecycle and keeps it.
    */
   private windows(entry: Pick<Entry, "crossTurn">): { idleMs: number; maxAgeMs: number } {
+    if (codexWsIncrementalUploadEnabled()) {
+      return {
+        idleMs: this.customIdle ? this.idleMs : CODEX_WS_INCREMENTAL_IDLE_MS,
+        maxAgeMs: this.customAge ? this.maxAgeMs : CODEX_WS_INCREMENTAL_MAX_AGE_MS,
+      };
+    }
     return entry.crossTurn
       ? { idleMs: this.crossTurnIdleMs, maxAgeMs: this.crossTurnMaxAgeMs }
       : { idleMs: this.idleMs, maxAgeMs: this.maxAgeMs };

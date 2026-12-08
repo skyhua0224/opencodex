@@ -15,7 +15,7 @@ import { collectServiceStatusJson } from "./status-json";
 import { assertServiceAuthEnvironment } from "./auth-preflight";
 import { assertServiceEnvironmentMatchesInstall } from "./guards";
 import { resolveServiceListenPort } from "./definition";
-import { reportServiceServing } from "./health";
+import { markServiceLog, reportServiceServing, servingRuntimePid } from "./health";
 import { platformOps, proxyStillLiveAfterStop, stopTrackedProxyForServiceCommand, installServiceSafely, installFreshWindowsSchedulerSafely, removeServiceInstallState, isServiceInstalled } from "./orchestration";
 import { repairService } from "./repair";
 import type { ServiceRepairVerb } from "./repair";
@@ -24,7 +24,7 @@ import { ownershipMutationLeaseStatusLine } from "./ownership-mutation-lease.mjs
 import { foreignServiceOwnerRefusal, unknownServiceOwnerRefusal } from "./repair";
 import type { ServiceBackend } from "./state";
 import { unitPath } from "./systemd";
-import { inspectWindowsSchedulerServiceStatus, schtasksErrorDetail, probeWindowsSchedulerTask } from "./windows-scheduler";
+import { inspectWindowsSchedulerServiceStatus, schtasksErrorDetail, probeWindowsSchedulerTask, startWindowsSchedulerService, windowsSchedulerStartRecovery } from "./windows-scheduler";
 import type { WindowsSchedulerTaskProbe } from "./windows-scheduler";
 import { win32 } from "node:path";
 import { serviceDiagnosticsSummary } from "./diagnostics";
@@ -32,6 +32,7 @@ import { runServiceClaim } from "./claim";
 import { createSupervisionLatch, desktopServiceCommandRefusal } from "./desktop-command-guard";
 import { linuxServiceBootHint } from "./linux-linger";
 import { diagnoseDesktopStartup, desktopLoginStatusSummary } from "./desktop-startup";
+import { completeWindowsServiceStopReceipt, windowsServiceRemovalStop, windowsServiceStopBeforeRestore } from "./cli-windows-stop";
 
 /**
  * `restart` is NO LONGER folded into `repair`.
@@ -56,6 +57,7 @@ export interface ParsedServiceArgs {
   invalid: string[];
   /** `--json`: accepted for `status` only; planServiceCommand rejects it elsewhere. */
   json: boolean;
+  allowUac?: boolean;
 }
 
 export type ServiceInstallationState = "installed" | "absent" | "unknown";
@@ -139,7 +141,7 @@ export type ServiceCommandPlan =
 
 export function planServiceCommand(
   args: string[],
-  options: { platform?: NodeJS.Platform; probeInstallation?: () => ServiceInstallationProbe } = {},
+  options: { platform?: NodeJS.Platform; probeInstallation?: () => ServiceInstallationProbe; readBackend?: () => ServiceBackend } = {},
 ): ServiceCommandPlan {
   const parsed = parseServiceArgs(args);
   if (parsed.invalid.length > 0) {
@@ -156,6 +158,13 @@ export function planServiceCommand(
   }
 
   const hasExplicitSubcommand = args.some(arg => !arg.startsWith("--"));
+  if (parsed.allowUac) {
+    if (!hasExplicitSubcommand || parsed.sub !== "install" || (options.platform ?? process.platform) !== "win32"
+      || (parsed.backend ?? (options.readBackend ?? readServiceBackend)()) !== "scheduler") {
+      return { ok: false, message: "--allow-uac requires an explicit Windows service install using the Task Scheduler backend." };
+    }
+    parsed.backend = "scheduler";
+  }
   let installed = false;
   if (!hasExplicitSubcommand && parsed.backend === null) {
     const probe = (options.probeInstallation ?? probeServiceInstallation)();
@@ -183,9 +192,11 @@ export function parseServiceArgs(args: string[]): ParsedServiceArgs {
   let sub: string | undefined;
   let backend: ServiceBackend | null = null;
   let json = false;
+  let allowUac = false;
   const invalid: string[] = [];
   for (const arg of args) {
     if (arg === "--json") json = true;
+    else if (arg === "--allow-uac") allowUac = true;
     else if (arg === "--native") {
       if (backend === "scheduler") { invalid.push("--native (conflicts with --scheduler)"); continue; }
       backend = "native";
@@ -198,7 +209,7 @@ export function parseServiceArgs(args: string[]): ParsedServiceArgs {
     else if (sub === undefined) sub = arg;
     else invalid.push(arg);
   }
-  return { sub: normalizeServiceSubcommand(sub), backend, invalid, json };
+  return { sub: normalizeServiceSubcommand(sub), backend, invalid, json, ...(allowUac ? { allowUac } : {}) };
 }
 
 /** Remove the service credential only when no client connection can own it. */
@@ -247,6 +258,8 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
       process.exit(1);
     }
     const { parsed, command } = plan;
+    // Before any manager action: a refusal from the first start must land after this mark (#9230).
+    const logMark = markServiceLog();
     const refusal = desktopServiceCommandRefusal(command, undefined, supervisionLatch);
     if (refusal) {
       console.error(refusal);
@@ -276,6 +289,11 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
     // repaired and serving on port 10100" — and the checkmark was the false half: the
     // existing registration had been restarted, not repaired (#4914).
     let repairError: unknown;
+    // A restart must end with a different runtime answering. The pid that answers now is what
+    // the serving check compares against; a surviving wrapper's old child still answers healthz
+    // and used to be reported as "restarted and serving" (#7771). Repair may keep a healthy
+    // runtime by design, so only restart asks for a replacement.
+    const replacing = verb === "restart" ? await servingRuntimePid() : null;
     try {
       await repairService({ verb, supervisionLatch });
     } catch (error) {
@@ -286,7 +304,7 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
     // defect class this unit exists to close. Windows bakes its port into the
     // scheduler wrapper or the WinSW XML, both of which installedServiceListenPort()
     // now reads.
-    await reportServiceServing(verb === "restart" ? "restarted" : "repaired", {}, repairError);
+    await reportServiceServing(verb === "restart" ? "restarted" : "repaired", { replacing, logMark }, repairError);
     if (repairError !== undefined) process.exitCode = 1;
     return;
   }
@@ -323,7 +341,7 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
             throw new Error(`Task Scheduler state could not be verified before install: ${scheduler.detail}`);
           }
           if (scheduler.status === "absent") {
-            await installFreshWindowsSchedulerSafely({ supervisionLatch });
+            await installFreshWindowsSchedulerSafely({ supervisionLatch, allowUac: parsed.allowUac });
           } else {
             await installServiceSafely(backend, ops.install, { supervisionLatch });
           }
@@ -355,7 +373,7 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
       // The wrapper was written moments ago in this process, so the configured port
       // and the baked one cannot have diverged yet — unlike `start`, which reads the
       // installed artifact instead.
-      await reportServiceServing("installed", { port: resolveServiceListenPort() });
+      await reportServiceServing("installed", { port: resolveServiceListenPort(), logMark });
       if (process.platform === "linux") console.log(linuxServiceBootHint());
       // Service users never reach the `ocx start` prompt: the proxy they run is the
       // supervised child, which always carries OCX_SERVICE=1. This command, though, is
@@ -387,23 +405,39 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
         process.exitCode = 1;
         break;
       }
-      ops.start();
-      await reportServiceServing("started");
+      // Only a confirmed missing Scheduler registration becomes advice; anything else still throws.
+      const missingTask = startWindowsSchedulerService(() => { ops.start(); },
+        process.platform === "win32" && backend === "scheduler" ? windowsSchedulerStartRecovery : () => null);
+      if (missingTask) {
+        console.error(`❌ ${missingTask}`);
+        process.exitCode = 1;
+        break;
+      }
+      await reportServiceServing("started", { logMark });
       break;
     }
     case "stop": {
       assertServiceEnvironmentMatchesInstall();
-      // Only stop what is actually installed. The unguarded call ran a real `launchctl unload`
-      // (and its Windows/Linux twins) even with nothing installed.
-      if (ops.status() !== null || isServiceInstalled()) {
-        ops.stop();
+      // Windows (#7771): Part A, the teardown receipt, the tracked proxy and Part B, with the
+      // restore below only after all of them; the receipt completes once the restore ran.
+      let windowsReceipt: string | undefined;
+      if (process.platform === "win32") {
+        const checked = await windowsServiceStopBeforeRestore();
+        if (!checked.ok) { process.exitCode = 1; break; }
+        windowsReceipt = checked.nonce;
+      } else {
+        // Only stop what is actually installed. The unguarded call ran a real `launchctl unload`
+        // (and its Linux twin) even with nothing installed.
+        if (ops.status() !== null || isServiceInstalled()) {
+          ops.stop();
+        }
+        await stopTrackedProxyForServiceCommand();
       }
-      await stopTrackedProxyForServiceCommand();
       {
         // Verify rather than trust the stop command: a surviving wrapper respawns its child
         // seconds later, and restoring native Codex on top of a live proxy is the failure #764
-        // reports as "stop reports success without stopping the proxy".
-        const survivor = await proxyStillLiveAfterStop();
+        // reports as "stop reports success without stopping the proxy". Windows confirmed it above.
+        const survivor = process.platform === "win32" ? null : await proxyStillLiveAfterStop();
         if (survivor) {
           console.error(
             `❌ service stop did not take effect: a proxy is still listening on port ${survivor.port}.`
@@ -436,6 +470,8 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
           console.error(`⚠️  ${grok.message}`);
           process.exitCode = 1;
         }
+        // The shared teardown ran; only then is the receipt's obligation discharged.
+        if (restore.success && grok.ok) completeWindowsServiceStopReceipt(windowsReceipt);
       }
       break;
     }
@@ -460,10 +496,20 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
     case "uninstall":
     case "remove":
       assertServiceEnvironmentMatchesInstall();
-      try { ops.stop(); } catch (err) {
-        console.warn(`⚠️  Service stop failed: ${err instanceof Error ? err.message : String(err)}`);
+      // #7771: the removal's receipt is claimed before the child stop and discharged only
+      // after the shared restore below, exactly like `ocx service stop`.
+      let windowsRemovalReceipt: string | undefined;
+      if (process.platform === "win32") {
+        // #7771: a task deleted under a live `:loop` wrapper leaves it relaunching the proxy.
+        const removal = await windowsServiceRemovalStop();
+        if (!removal.ok) process.exit(1);
+        windowsRemovalReceipt = removal.nonce;
+      } else {
+        try { ops.stop(); } catch (err) {
+          console.warn(`⚠️  Service stop failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        await stopTrackedProxyForServiceCommand();
       }
-      await stopTrackedProxyForServiceCommand();
       try {
         ops.uninstall();
       } catch (err) {
@@ -486,6 +532,8 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
           console.error(`⚠️  ${grok.message}`);
           process.exitCode = 1;
         }
+        // The shared teardown ran; only then is the receipt's obligation discharged.
+        if (restore.success && grok.ok) completeWindowsServiceStopReceipt(windowsRemovalReceipt);
       }
       removeServiceInstallState();
       const tokenCleanup = removeServiceTokenAfterUninstall();

@@ -8,12 +8,14 @@ import { mergeStaticImports } from "./update-review-table";
 const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
   "bin/ocx.mjs": [
     // Pre-mutation mutex admission and session/argument verification.
-    'import { acquireSyncGuard } from "../src/update/sync-update-mutex.mjs";',
+    'import { acquireSyncGuard, staleUpdateMarkerHint } from "../src/update/sync-update-mutex.mjs";',
     'import { isOrchestratedUpdateArgv, parseOrchestratedUpdateArgs, parseOrchestratedChildArgs } from "../src/update/orchestrated-arguments.mjs";',
     'import { createLegacyUpdateSession, createOrchestratedChildSession, decodeOrchestratedExpect } from "../src/update/orchestrated-session.mjs";',
+    'import { matchesOrchestratedPnpmOwner } from "../src/update/orchestrated-pnpm.mjs";',
     'import { createUpdatePlanToken } from "../src/update/orchestrated-token.mjs";',
     // The orchestration driver starts an independently admitted update child.
     'import { applyNodeOrchestratedUpdate } from "../src/update/orchestrated-node-driver.mjs";',
+    'import { orchestratedUpdateStderrLine } from "../src/update/orchestrated-stderr.mjs";',
     // Package supervisor spawn is guarded by package authorization.
     'import { runPosixInstallerSync } from "../src/update/posix-install-supervisor.mjs";',
     "import { guardedRun, guardedSpawn, guardedSpawnSync, guardedExit, probeProcessAlive, relayOwnSignal } from \"../src/update/mutation-guard.mjs\";",
@@ -23,7 +25,7 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { forwardLauncherSignals } from \"../src/lib/launcher-signal-forwarding.mjs\";",
     "import { desktopCliRecordPath } from \"../src/lib/desktop-cli-record.mjs\";",
     "import { STOP_HISTORY_INCOMPLETE_EXIT_CODE } from \"../src/update/stop-contract.mjs\";",
-    "import { probeProxyLiveness } from \"../src/update/proxy-liveness-probe.mjs\";",
+    "import { probeProxyEndpoint, probeProxyLiveness } from \"../src/update/proxy-liveness-probe.mjs\";",
     "import { decidePostStopUpdate } from \"../src/update/stop-decision.mjs\";",
     "import { createUpdateServiceHomePolicy, isUpdateHomeProbe, parseUpdateWorkerHome, UPDATE_HOME_LAUNCHER_PROTOCOL, UPDATE_PACKAGE_ONLY_EXIT_CODE, UPDATE_PACKAGE_ONLY_PROTOCOL_VERSION } from \"../src/update/service-home-policy.mjs\";",
     "import { probeUpdateServiceHome, supportsUpdateHomeProbe, updateHomeProbeEnvironment } from \"../src/update/service-home-probe.mjs\";",
@@ -40,6 +42,7 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { scopeTranspilerCacheToRuntime } from \"../src/lib/bun-transpiler-cache-scope.mjs\";",
     "import { findDesktopCli, findPathBun } from \"../src/lib/bun-path-runtime.mjs\";",
     "import { npmInvocation } from \"../src/update/npm-invocation.mjs\";",
+    "import { appendOwnPackageManagerPath, ownPackageManagerDirs } from \"../src/update/own-tool-path.mjs\";",
     // Both installer entry points authorize the package spawn.
     'import { runNpmInstall, runWindowsInstallerSync } from "../src/update/npm-install.mjs";',
     "import { pnpmInvocationForPath, resolvePnpmCommands } from \"../src/update/pnpm-invocation.mjs\";",
@@ -51,8 +54,8 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { npmCachePreflightFailureMessage, resolveNpmCachePath, runNpmCachePreflight, } from \"../src/update/npm-cache-preflight.mjs\";",
     "import { handoffWindowsTrayForUpdate, planWindowsTrayUpdate } from \"../src/update/tray-update-plan.mjs\";",
     "import { bootRestoreProbe, launcherUsableAfterNpmUpdate, transactionalNpmUpdate as transactionalNpmUpdateSync, transactionalNpmUpdateAsync } from \"../src/update/transactional-install.mjs\";",
-    "import { manualUpdateFailureGuidance, npmUpdateFailureGuidance } from \"../src/update/update-failure-guidance.mjs\";",
-    "import { captureCodexCliTransportEnv, CODEX_CLI_TRANSPORT_ENV_KEYS, CODEX_CLI_VERSION_MANAGER_ROOT_ENV_SLOTS, codexCliInspectionLookupSeeds, carriesCodexCliUpdateInspectionContext, isCodexCliUpdateInspectionArgv, } from \"../src/update/codex-cli-update-launch-policy.mjs\";",
+    "import { dashboardStopMarker, manualUpdateFailureGuidance, npmUpdateFailureGuidance, takeDashboardStopToken } from \"../src/update/update-failure-guidance.mjs\";",
+    "import { captureCodexCliTransportEnv, CODEX_CLI_TRANSPORT_ENV_KEYS, CODEX_CLI_VERSION_MANAGER_ROOT_ENV_SLOTS, codexCliInspectionLookupSeeds, carriesCodexCliUpdateInspectionContext, isCodexCliUpdateInspectionArgv, launchContextCarriesEnvNames, } from \"../src/update/codex-cli-update-launch-policy.mjs\";",
     "import { freshServingPid, hasRestartableServiceManager, readParentPid, readServiceManagerPid, restartServiceManagerJob, supervisionVerdict, unsettledManagerWarning, unsupervisedRuntimeWarning, } from \"../src/update/supervised-recovery.mjs\";"
   ],
   "src/update/async-check.ts": [
@@ -87,8 +90,8 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { removePid, removeRuntimePort } from \"../config/process-state\";",
     "import { dropWindowsTcpRowsForLocalPort } from \"../server/windows-tcp-drop\";",
     "import { stopWinswService } from \"../lib/winsw\";",
-    "import { stopWindows } from \"../service\";",
-    "import { killWindowsSchedulerWrappers } from \"../lib/windows-service-wrappers\";",
+    // #7771: Part A of the checked Windows stop; its authorizer is the service mutation gate.
+    "import { runWindowsServiceStopPartA } from \"../service/windows-service-stop\";",
     "import { guardedRun, guardedKill, guardedExecFileSync, materializeMutationData, UpdateMutationRefusedError, type UpdateMutationAuthorizer } from \"./mutation-guard.mjs\";"
   ],
   "src/update/guarded-tray-ops.ts": [
@@ -101,6 +104,8 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     'import { protectOrchestratedWorkerSignals } from "./orchestrated-child.mjs";',
     'import { runPosixInstallerSync } from "./posix-install-supervisor.mjs";',
     'import { runWindowsInstallerSync } from "./npm-install.mjs";',
+    // Formatting only: recovery guidance for a refusal by a witnessless update marker (#8524).
+    'import { staleUpdateMarkerHint } from "./sync-update-mutex.mjs";',
     'import { verifyOrchestratedInstall } from "./orchestrated-tree.mjs";',
     "import { guardedRun, guardedSpawn, guardedSpawnSync } from \"./mutation-guard.mjs\";",
     "import { probeSpawn, probeSpawnSync } from \"./mutation-guard.mjs\";",
@@ -112,7 +117,7 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { decidePostStopUpdate } from \"./stop-decision.mjs\";",
     "import { existsSync, readFileSync, readdirSync } from \"node:fs\";",
     "import { fileURLToPath } from \"node:url\";",
-    "import { dirname, join, resolve } from \"node:path\";",
+    "import { dirname, isAbsolute, join, resolve } from \"node:path\";",
     "import { getConfigDir, getConfigPath, loadConfig } from \"../config\";",
     'import { runConfigPreflight } from "./config-preflight";',
     "import { readPid, readRuntimePort, getRuntimePortPath } from \"../config/process-state\";",
@@ -124,7 +129,7 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { npmInvocation } from \"./npm-invocation.mjs\";",
     "import { pnpmInvocation, pnpmInvocationForPath, resolvePnpmCommands } from \"./pnpm-invocation.mjs\";",
     "import { detectInstallOwnershipFromPath } from \"./install-detection.mjs\";",
-    "import { pnpmOwnerInvocation, readPnpmGlobalPackage, resolvePnpmGlobalOwner, runPnpmGlobalUpdate, } from \"./pnpm-global-install.mjs\";",
+    "import { pnpmOwnerInvocation, pnpmOwnerEnvironment, readPnpmGlobalPackage, resolvePnpmGlobalOwner, runPnpmGlobalUpdate, } from \"./pnpm-global-install.mjs\";",
     "import { checkRegistryPackageIntegrity } from \"./registry-integrity.mjs\";",
     "import { npmCachePreflightFailureMessage, runNpmCachePreflight, } from \"./npm-cache-preflight.mjs\";",
     "import { handoffWindowsTrayForUpdate, planWindowsTrayUpdate } from \"./tray-update-plan.mjs\";",
@@ -137,7 +142,9 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { freshServingPid, hasRestartableServiceManager, readParentPid, readServiceManagerPid, restartServiceManagerJob, supervisionVerdict, unsettledManagerWarning, unsupervisedRuntimeWarning, } from \"./supervised-recovery.mjs\";"
   ],
   "src/update/install-detection.mjs": [
-    "import { existsSync, readFileSync, realpathSync, statSync } from \"node:fs\";"
+    "import { existsSync, readFileSync, realpathSync, statSync } from \"node:fs\";",
+    // Dependency-free pnpm store-layout spelling shared with the tree verifier (#8183).
+    "import { isInMarkedPnpmCustomStore, isInPnpmGlobalStoreLinks } from \"./pnpm-store-layout.mjs\";"
   ],
   "src/update/job-pinned-start.ts": [
     "import { guardedSpawn } from \"./mutation-guard.mjs\";",
@@ -164,12 +171,10 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { handoffWindowsTrayForUpdate, planWindowsTrayUpdate } from \"./tray-update-plan.mjs\";"
   ],
   "src/update/job-windows-restart.ts": [
-    "import { join } from \"node:path\";",
-    "import { getConfigDir } from \"../config\";",
-    "import { guardedStopWinsw, guardedStopWindows, guardedKillWindowsWrappers } from \"./guarded-runtime-ops\";",
-    "import { readServiceBackend } from \"../service\";"
+    "import { guardedStopWindowsChecked } from \"./guarded-runtime-ops\";"
   ],
   "src/update/job.ts": [
+    "import { debPackageOwning, debUpdateHint } from \"./deb-ownership\";",
     "import { guardedRun, guardedSpawnSync, materializeMutationData } from \"./mutation-guard.mjs\";",
     "import { probeSpawn, probeSpawnSync } from \"./mutation-guard.mjs\";",
     "import { existsSync, mkdirSync, readFileSync } from \"node:fs\";",
@@ -185,15 +190,16 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { guardedKillProxy, guardedRemovePid, guardedRemoveRuntimePort, guardedDropWindowsTcp, guardedPublishJob, type KillProxy } from \"./guarded-runtime-ops\";",
     "import { isHealthzVersion, isOpencodexHealthz, probeHostname, proxyIdentityAt, type HealthzIdentity, } from \"../server/proxy-liveness\";",
     "import { isServiceInstalled, isServiceViable } from \"../service\";",
-    "import { stopWindowsServiceWrappersBestEffort } from \"./job-windows-restart\";",
+    "import { stopWindowsServiceForRestart, WINDOWS_SERVICE_STOP_ABORT } from \"./job-windows-restart\";",
     "import { createUpdateServiceHomePolicy, inspectUpdateServiceHome, type UpdateServiceHomeInspector } from \"./service-home-authority\";",
     "import { runUpdateRestartWithOwnershipLease, type ServiceOwnershipResolution } from \"./restart-ownership\";",
     "import { restartServiceManagerAfterUpdate, unsettledManagerRestartFailure, unsupervisedRestartFailure, type ManagerRestartFn } from \"./job-supervised-restart\";",
     "import { type Channel, type Installer, PKG, STANDALONE_UPDATE_HINT, checkUpdatePackageIntegrity, currentVersion, defaultUpdateTag, detectInstall, detectInstallOwnership, latestVersion, miseUpdateCommand, updateCommand, updateCommandStr, resolveCurrentPnpmGlobalOwner, resolvePnpmActiveLauncher, } from \"./index\";",
+    "import { managedReleaseDirectory } from \"./managed-release\";",
     "import { isNewer } from \"./notify\";",
     "import { isRealBunBinary } from \"../lib/bun-binary-validator.mjs\";",
     "import { planWindowsTrayUpdate } from \"./tray-update-plan.mjs\";",
-    "import { GUI_UPDATE_FAILURE_NEXT_STEP } from \"./update-failure-guidance.mjs\";",
+    "import { DASHBOARD_STOP_ARG, dashboardStopFailureMessage, GUI_UPDATE_FAILURE_NEXT_STEP, readDashboardStopReason } from \"./update-failure-guidance.mjs\";",
     "import { npmCachePreflightFailureMessage, runNpmCachePreflight, type NpmCachePreflightReason, } from \"./npm-cache-preflight.mjs\";",
     "import { guiUpdateWorkerCommand } from \"./worker-launch\";",
     "import { prepareWorkerUpdateHome, packageOnlyUpdateSucceeded } from \"./job-update-home\";",
@@ -201,6 +207,11 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { spawnWorkerPinnedStart } from \"./job-pinned-start\";",
     "import { spawnBindProbe, strictBindProbeScript } from \"./bind-probe\";",
     "import { withoutUpdateTeardownHandover, withUpdateTeardownHandover } from \"./teardown-handover\";"
+  ],
+  // #8911: a read-only accessor of the launch context the Node launcher bound at startup;
+  // it opens no process, file or network capability and only selects update guidance.
+  "src/update/managed-release.ts": [
+    "import { trustedManagedReleaseOptIn } from \"../cli/launcher-context\";"
   ],
   "src/update/mise-launcher-target.ts": [
     "import { realpathSync } from \"node:fs\";",
@@ -236,11 +247,29 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     // Package supervisor dispatch is guarded; arguments are materialized before authorization.
     'import { guardedSpawn, guardedSpawnSync, materializeMutationData } from "./mutation-guard.mjs";',
     "import { dirname, join, win32 } from \"node:path\";",
-    "import { fileURLToPath } from \"node:url\";"
+    "import { fileURLToPath } from \"node:url\";",
+    // Windows installer witness publication before the supervisor request (#8524).
+    'import { publishWindowsInstallerPid } from "./windows-installer-marker.mjs";',
+    // Refuses the Windows supervisor test seam outside a test process.
+    'import { isTestHomeGuardArmed } from "./test-home-guard.mjs";'
   ],
   "src/update/npm-invocation.mjs": [
     "import { existsSync, realpathSync } from \"node:fs\";",
     "import { win32 } from \"node:path\";"
+  ],
+  "src/update/windows-installer-marker.mjs": [
+    // Unique temp name for the marker publication.
+    'import { randomUUID } from "node:crypto";',
+    // Marker publication: replaces only a marker awaiting an installer.
+    'import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";',
+    // Read-only home derivation for the test-home guard.
+    'import { dirname } from "node:path";',
+    // Signal-zero liveness of an earlier recorded supervisor.
+    'import { probeProcessAlive } from "./mutation-guard.mjs";',
+    // Read-only: the installer supervisor's creation identity, and judging an earlier one by it.
+    'import { observeRecordedHolder, startIdentityOf } from "../lib/process-holder.mjs";',
+    // Refuses the real home under test.
+    'import { assertNotRealHomeUnderTest } from "./test-home-guard.mjs";',
   ],
   // Supervisor entry: its reviewed caller launches it through the package-guarded spawn; it runs only what its stdin caller supplies.
   "src/update/posix-install-supervisor-entry.mjs": [
@@ -258,19 +287,27 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     'import { fileURLToPath } from "node:url";',
     // Read-only construction of the supervisor entry path.
     'import { dirname, join } from "node:path";',
+    // Read-only: the installer's creation identity, recorded beside its PID in the marker.
+    'import { startIdentityOf } from "../lib/process-holder.mjs";',
   ],
   // Admission mutex and home checks precede update mutation.
   "src/update/sync-update-mutex.mjs": [
     // Pre-mutation home creation and read-only marker inspection.
     'import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";',
     // Read-only construction of admission and marker paths.
-    'import { dirname, join } from "node:path";',
+    'import { dirname, join, posix, win32 } from "node:path";',
     // Pre-mutation admission lease and read-only lease inspection.
     'import { acquireOwnershipMutationLease, inspectOwnershipMutationLease, ownershipMutationLeasePath } from "../service/ownership-mutation-lease.mjs";',
     // Read-only construction of ownership lease paths.
     'import { serviceStateFilesFor } from "../service/install-state-contract.mjs";',
     // Pre-mutation test-home assertion and read-only test detection.
     'import { assertNotRealHomeUnderTest, isTestHomeGuardArmed } from "./test-home-guard.mjs";',
+    // Read-only: judges a recorded worker or installer by its creation identity before any signal-zero answer.
+    'import { observeRecordedHolder } from "../lib/process-holder.mjs";',
+  ],
+  // Read-only Debian package ownership: a fixed /usr/bin/dpkg-query, no shell; it names a command and installs nothing.
+  "src/update/deb-ownership.ts": [
+    'import { spawnSync } from "node:child_process";',
   ],
   // Pre-mutation admission mutex and read-only inspection re-export.
   "src/update/sync-update-mutex.ts": ['export * from "./sync-update-mutex.mjs";'],
@@ -281,10 +318,10 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { acquireOwnershipMutationLease, ownershipMutationLeaseChildEnvironment, unprivilegedOwnershipMutationEnvironment, } from \"../service/ownership-mutation-lease.mjs\";"
   ],
   "src/update/pnpm-global-install.mjs": [
-    "import { existsSync, readFileSync, realpathSync, statSync } from \"node:fs\";",
-    "import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from \"node:path\";",
+    "import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from \"node:fs\";",
+    "import { basename, dirname, isAbsolute, join, parse, relative, resolve, win32 } from \"node:path\";",
     "import { pnpmInvocationForPath } from \"./pnpm-invocation.mjs\";",
-    "import { verifyPnpmInstallTree } from \"./transactional-install.mjs\";"
+    "import { pnpmPackageUsesGlobalStoreLinks, verifyPnpmInstallTree } from \"./transactional-install.mjs\";"
   ],
   "src/update/pnpm-invocation.mjs": [
     "import { existsSync } from \"node:fs\";",
@@ -307,7 +344,9 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { checkForUpdate, type UpdateCheckResult } from \"./job\";",
     "import { currentVersion, defaultUpdateTag, detectInstall, detectInstallOwnership, miseUpdateCommand, type Channel, type Installer } from \"./index\";",
     "import { isSourceBuildVersion, readVersionCache, REFRESH_INTERVAL_MS, writeFreshVersionCache } from \"./notify\";",
-    "import { latestVersionAsync } from \"./async-check\";"
+    "import { latestVersionAsync } from \"./async-check\";",
+    "import { managedReleaseDirectory } from \"./managed-release\";",
+    "import { debPackageOwning } from \"./deb-ownership\";"
   ],
   "src/update/registry-integrity.mjs": [],
   "src/update/restart-ownership.ts": [
@@ -345,6 +384,10 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
   "src/update/supervised-recovery.mjs": [
     "import { guardedRun, guardedSpawnSync, UpdateMutationRefusedError } from \"./mutation-guard.mjs\";"
   ],
+  "src/update/own-tool-path.mjs": [
+    "import { lstatSync, readlinkSync } from \"node:fs\";",
+    "import { delimiter, dirname, isAbsolute, join, resolve, sep } from \"node:path\";"
+  ],
   "src/update/teardown-handover.ts": [
     "import { clearPendingTeardown, isPendingTeardownAbandoned, listPendingTeardowns, pendingTeardownPathFor, pendingTeardownsAreExactly, readPendingTeardown, } from \"../config/pending-teardown\";",
     "import { isLikelyOcxProcess } from \"../config/process-state\";",
@@ -354,9 +397,11 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { guardedRenameSync, ownedArtifactRm } from \"./mutation-guard.mjs\";",
     "import { probeSpawnSync } from \"./mutation-guard.mjs\";",
     "import { randomBytes } from \"node:crypto\";",
-    "import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from \"node:fs\";",
-    "import { basename, dirname, join } from \"node:path\";"
+    "import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from \"node:fs\";",
+    "import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from \"node:path\";",
+    "import { isInMarkedPnpmCustomStore } from \"./pnpm-store-layout.mjs\";"
   ],
+  "src/update/orchestrated-stderr.mjs": [],
   "src/update/tray-update-plan.mjs": [],
   "src/update/update-failure-guidance.mjs": [
     "import { pnpmGlobalCommandArgs } from \"./pnpm-global-install.mjs\";"
@@ -383,6 +428,8 @@ const baseDeferredImports: readonly string[] = [
   "src/update/index.ts:runUpdateWithSession:{ serviceReinstallArgs } = await import(\"../service\")",
   "src/update/index.ts:runUpdateWithSession:{ guardedReclaimListenPort: reclaimListenPort } = await import(\"./guarded-port-reclaim\")",
   "src/update/index.ts:runUpdateWithSession:{ isServiceViable } = await import(\"../service\")",
+  // Read-only: names the Debian package update command for a standalone install that dpkg owns.
+  "src/update/index.ts:runUpdateWithSession:deb = await import(\"./deb-ownership\")",
   "src/update/index.ts:runUpdateWithSession:{ guardedStartWindowsTray } = await import(\"./guarded-tray-ops\")",
   "src/update/job-update-tray.ts:defaultWorkerTrayHandoff:{ getWindowsTrayStatus, guardedStartWindowsTray, guardedStopWindowsTray } = await import(\"./guarded-tray-ops\")",
   "src/update/job.ts:restartAfterUpdate:{ serviceReinstallArgs } = await import(\"../service\")"

@@ -19,9 +19,10 @@ import { prepareEffortNormalization, stripEmptyLadderEffort, supportedLadderFor 
 import { resolveOpenCodeGoTransport } from "../../providers/opencode-go-transport";
 import { getOrAllocateRequestSessionLane } from "../request-log-conversation";
 import { shouldPreparePlaintextV2AgentMessages } from "../../responses/plaintext-v2-agent-messages";
+import { isPlaintextV2AgentMessagesEnabledForModel } from "../../config/multi-agent-surface";
 import { hasValidatedActiveReasoningEffort } from "../../responses/parser";
 import { responseTierAuthorityForProvider } from "../../providers/openai-tiers-destination";
-import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
+import { isCanonicalOpenAiForwardProvider, OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers";
 import { applyOpenAiVirtualModel } from "../../providers/openai-virtual-models";
 import { renameRoutedIdentityInContext } from "../../adapters/identity";
 import {
@@ -43,6 +44,9 @@ import { recordAttemptRequestedEffort } from "../request-log";
 import type { ResolvedFastPolicy } from "../../providers/fastwire";
 import { applyDroidResponsesReasoningDefault } from "../droid-reasoning-default";
 import { applyXaiOauthFastModel, xaiOauthFastModelForDecision } from "../../providers/xai-fast-model";
+import { comboBlocksSpeedTier, routeComboSpeedTiers } from "../../combos/speed";
+import { ultraFastTierEnabled } from "../../config/feature-flags";
+import { NATIVE_ULTRAFAST_MODELS } from "../../codex/catalog/native-ultrafast";
 
 /** Preview the billed xAI lane without mutating request state or resolving credentials. */
 export function previewXaiOauthWireModel(
@@ -50,6 +54,7 @@ export function previewXaiOauthWireModel(
   route: RouteResult,
   config: OcxConfig,
   inboundWire: InboundWire,
+  allowedSpeedTiers?: HandleResponsesOptions["comboSpeedTiers"],
 ): string {
   if (route.providerName !== "xai" || route.provider.authMode !== "oauth") return route.modelId;
   const provider = resolveWireProtocolOverride(
@@ -58,8 +63,13 @@ export function previewXaiOauthWireModel(
   const policy = fastPolicyForModel(
     provider, route.modelId, route.providerName, inboundWire, config.providers[route.providerName],
   );
+  const callerTier = parsed.options.serviceTier;
+  const allowed = allowedSpeedTiers ?? routeComboSpeedTiers(config, route.combo, route.credentialDomainRewrite);
+  const decision = comboBlocksSpeedTier(allowed, config.fastMode, callerTier, policy)
+    ? { kind: "drop" as const }
+    : decideTier(policy, config.fastMode, callerTier);
   return xaiOauthFastModelForDecision(
-    { ...route, provider }, decideTier(policy, config.fastMode, parsed.options.serviceTier),
+    { ...route, provider }, decision,
   ) ?? route.modelId;
 }
 
@@ -131,6 +141,24 @@ export async function resolveSubagentFallbackModelEligibility(args: {
 }
 
 
+/** Apply display preferences for the adapter that will produce the upstream reply. */
+export function applyReasoningDisplayPolicy(
+  parsed: OcxParsedRequest,
+  provider: OcxProviderConfig,
+  inboundWire: InboundWire,
+): void {
+  const summary = (parsed._rawBody as { reasoning?: { summary?: unknown } } | undefined)?.reasoning?.summary;
+  parsed.options.rawReasoningAsSummary = inboundWire === "responses"
+    && provider.adapter === "openai-chat" && provider.rawReasoningAsSummary === true
+    && summary !== "none";
+  if (inboundWire === "responses" && parsed._rawBody) {
+    parsed.options.hideThinkingSummary = summary === "none"
+      || (!summary && !hasValidatedActiveReasoningEffort(parsed.options)
+        && provider.showThinkingSummary !== true && !parsed.options.rawReasoningAsSummary);
+  }
+  parsed.options.hideRawReasoning = provider.hideRawReasoning === true;
+}
+
 /**
  * Apply every route-dependent request mutation against the final selected route.
  * Must run only after subagent fallback has settled the model/provider.
@@ -145,6 +173,7 @@ export async function applyFinalRouteRequestNormalization(args: {
   inboundTransport?: "websocket";
   claudeGoAffinity?: HandleResponsesOptions["claudeGoAffinity"];
   droidDefaultEffort?: HandleResponsesOptions["droidDefaultEffort"];
+  comboSpeedTiers?: HandleResponsesOptions["comboSpeedTiers"];
 }): Promise<void> {
   const { parsed, route, config, req, logCtx, inboundWire, inboundTransport } = args;
   parsed._chatCompletionsInput = inboundWire === "chat";
@@ -195,23 +224,15 @@ export async function applyFinalRouteRequestNormalization(args: {
     args.claudeGoAffinity ? args.claudeGoAffinity.sessionLane : getOrAllocateRequestSessionLane(req),
     routedProvider);
   parsed._plaintextV2AgentMessages = shouldPreparePlaintextV2AgentMessages({
-    enabled: config.plaintextV2AgentMessages === true,
+    // The client's selector, not the routed id: `multiAgentModeByModel` is keyed by catalog slug.
+    enabled: parsed._plaintextV2Decision === true
+      && isPlaintextV2AgentMessagesEnabledForModel(config, logCtx.requestedModel ?? responseModelId),
     inboundWire,
     canonicalChatGpt: isCanonicalOpenAiForwardProvider(route.provider),
     requestBody: parsed._rawBody,
   });
-  // Recompute from the original wire preference on every route, including fallback.
-  // A provider default never converts raw reasoning into a summary.
-  if (inboundWire === "responses" && parsed._rawBody) {
-    const summary = (parsed._rawBody as { reasoning?: { summary?: unknown } }).reasoning?.summary;
-    parsed.options.hideThinkingSummary = summary === "none"
-      || (!summary && !hasValidatedActiveReasoningEffort(parsed.options)
-        && route.provider.showThinkingSummary !== true);
-  }
-  // Provider policy, recomputed per final route like the summary default above so a fallback
-  // cannot inherit the previous target's choice. Raw content-channel reasoning is suppressed;
-  // provider-authored summaries stay on the summary channel and remain visible.
-  parsed.options.hideRawReasoning = route.provider.hideRawReasoning === true;
+  if (parsed._plaintextV2AgentMessages) parsed._plaintextV2EverPrepared = true;
+  applyReasoningDisplayPolicy(parsed, route.provider, inboundWire);
   if (preserveAnthropicResponseModel) parsed._responseModelId = responseModelId;
   logCtx.model = virtualModel?.selectedModelId ?? route.modelId;
   logCtx.provider = route.providerName;
@@ -269,15 +290,25 @@ export async function applyFinalRouteRequestNormalization(args: {
   );
   const modelServiceTierSupport = serviceTierSupportFromPolicy(fastPolicy);
   const callerTier = parsed.options.serviceTier;
-  // Capture destination evidence policy separately from the unchanged outbound Fast decision.
+  const allowed = args.comboSpeedTiers ?? routeComboSpeedTiers(config, route.combo, route.credentialDomainRewrite);
+  const nativeUltraFast = allowed !== undefined && route.providerName === OPENAI_CODEX_PROVIDER_ID
+    && isCanonicalOpenAiForwardProvider(route.provider)
+    ? ultraFastTierEnabled(config) && NATIVE_ULTRAFAST_MODELS.has(route.modelId)
+      && tierValueAfterDecision(decideTier(fastPolicy, undefined, "ultrafast"), "ultrafast") === "ultrafast"
+    : undefined;
+  const blocked = comboBlocksSpeedTier(allowed, config.fastMode, callerTier, fastPolicy, nativeUltraFast);
+  // Preserve the caller's requested tier for observation even when the target runs at standard speed.
   parsed.options.tierObservation = tierObservationContext(
     fastPolicy,
-    config.fastMode,
+    blocked ? false : config.fastMode,
     callerTier,
     responseTierAuthorityForProvider(route.provider),
   );
-  parsed.options.tierDecision = decideTier(fastPolicy, config.fastMode, callerTier);
+  parsed.options.tierDecision = blocked ? { kind: "drop" } : decideTier(fastPolicy, config.fastMode, callerTier);
   parsed.options.serviceTier = tierValueAfterDecision(parsed.options.tierDecision, callerTier);
+  if (blocked && parsed._rawBody && typeof parsed._rawBody === "object") {
+    delete (parsed._rawBody as Record<string, unknown>).service_tier;
+  }
   if (fastPolicy.capability === true && fastPolicy.fastWire === null) {
     warnFastWireCapabilityGap(route.providerName, route.modelId);
   }

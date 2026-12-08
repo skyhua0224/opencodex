@@ -1,3 +1,4 @@
+import { codexAccountFetch } from "./account-egress-runtime";
 import { createHash } from "node:crypto";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import type { CodexAccountCredentialRecord, OcxConfig } from "../types";
@@ -6,17 +7,22 @@ import {
   beginCodexAccountGenerationLiveCheck,
   getValidCodexToken,
   loadCodexAccountRecordSnapshot,
+  readCodexAccountRecord,
 } from "./account-store";
 import {
+  currentMainBearerMatches,
   getMainAccountToken,
   getValidMainAccountToken,
   MAIN_CODEX_ACCOUNT_ID,
   type NativeMainRefreshDependencies,
 } from "./main-account";
-import { withNativeMainCredentialAdmission } from "./native-main-admission";
+import { tryAcquireNativeMainProfileClaim, withNativeMainCredentialAdmission } from "./native-main-admission";
+import { DAYBREAK_BLUE_ALIAS, rosterDaybreakModels, selectCodexDaybreakModel, sortCodexDaybreakModels } from "./daybreak-model-choice";
 import {
   ACCOUNT_GATED_NATIVE_OPENAI_MODELS,
+  BUILT_IN_NATIVE_OPENAI_MODELS,
   NATIVE_GPT6_ASTRA_MODEL,
+  SUPPORTED_NATIVE_OPENAI_SLUGS,
 } from "./catalog/native-models";
 import { loadPersistedCodexRuntime } from "./runtime";
 import { codexRuntimeStateEpoch } from "./runtime";
@@ -400,6 +406,8 @@ export type CodexModelEntitlementStatus =
 
 interface CachedAccountModels {
   readonly credentialIdentity: string;
+  /** Process-local evidence for operations that require the exact outbound token. */
+  readonly credentialFingerprint?: string;
   /**
    * Client version this roster was fetched under. Upstream filters by it, so a roster is
    * only an answer for that version — an entry fetched under one must never satisfy a read
@@ -410,6 +418,7 @@ interface CachedAccountModels {
   readonly models: ReadonlySet<string>;
   readonly accessProgramsByModel?: ReadonlyMap<string, CodexAvailableAccessPrograms>;
   readonly availabilityNuxByModel?: ReadonlyMap<string, { message: string }>;
+  readonly capabilitiesByModel?: ReadonlyMap<string, NativeRosterCapabilities>;
   readonly confirmed: boolean;
   readonly provenance?: CodexModelEntitlementProvenance;
 }
@@ -418,12 +427,37 @@ export interface CodexModelEntitlementSnapshot {
   readonly modelsByAccount: ReadonlyMap<string, ReadonlySet<string>>;
   readonly accessProgramsByAccount?: ReadonlyMap<string, ReadonlyMap<string, CodexAvailableAccessPrograms>>;
   readonly availabilityNuxByAccount?: ReadonlyMap<string, ReadonlyMap<string, { message: string }>>;
+  readonly capabilitiesByAccount?: ReadonlyMap<string, ReadonlyMap<string, NativeRosterCapabilities>>;
   readonly clientVersionByAccount: ReadonlyMap<string, string>;
   readonly confirmedAccountIds: ReadonlySet<string>;
   readonly credentialIdentities: ReadonlyMap<string, string>;
 }
 
 export type CodexAvailableAccessPrograms = Readonly<Record<string, readonly string[]>> | null;
+
+export interface NativeRosterCapabilities {
+  supports_reasoning_effort_updates?: boolean;
+  supports_experimental_context?: boolean;
+  context_window?: number;
+  max_context_window?: number;
+}
+
+function nativeRosterCapabilities(row: Record<string, unknown>): NativeRosterCapabilities {
+  const capabilities: NativeRosterCapabilities = {};
+  for (const field of ["supports_reasoning_effort_updates", "supports_experimental_context"] as const) {
+    if (typeof row[field] === "boolean") capabilities[field] = row[field];
+  }
+  for (const field of ["context_window", "max_context_window"] as const) {
+    const value = row[field];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) capabilities[field] = value;
+  }
+  if (capabilities.context_window !== undefined && capabilities.max_context_window !== undefined
+    && capabilities.context_window > capabilities.max_context_window) {
+    delete capabilities.context_window;
+    delete capabilities.max_context_window;
+  }
+  return capabilities;
+}
 
 export type CodexModelEntitlementState = "granted" | "denied" | "unknown";
 
@@ -470,12 +504,25 @@ export interface CodexEntitlementFreshnessOptions extends Pick<
   | "signal"
 > {
   readonly waitMs?: number;
+  /** Omit accounts outside the caller's scope before observing credential identity or scheduling work. */
+  readonly excludeAccountIds?: ReadonlySet<string>;
   /** Test seam for the native-main admission fence around the refresh workset. */
   readonly nativeMainCredentialAdmission?: typeof withNativeMainCredentialAdmission;
 }
 
 const accountModelsCache = new Map<string, CachedAccountModels>();
 const accountModelsFlights = new Map<string, Promise<CachedAccountModels>>();
+// Weak ownership follows callers' snapshot lifetimes without retaining account history.
+let retiredAccountModels = new WeakSet<CachedAccountModels>();
+let snapshotAccountModels = new WeakMap<CodexModelEntitlementSnapshot, readonly CachedAccountModels[]>();
+
+interface AccountModelsFlightFence {
+  invalidationGeneration: number;
+  pending: number;
+}
+
+// Retained only while an account has pending flights, never as an unbounded invalidation history.
+const accountModelsFlightFences = new Map<string, AccountModelsFlightFence>();
 
 interface NegativeCredentialMemo {
   readonly credentialIdentity: string | null;
@@ -510,6 +557,26 @@ function accountIdOfCacheKey(key: string): string {
   return separator === -1 ? key : key.slice(0, separator);
 }
 
+/** Retire the exact evidence object, including snapshots that already captured it. */
+function deleteCachedAccountModels(key: string): void {
+  const entry = accountModelsCache.get(key);
+  if (entry) retiredAccountModels.add(entry);
+  accountModelsCache.delete(key);
+}
+
+/** An invalidated fetch is unknown to every consumer, not just absent from the cache. */
+function retiredAccountModelsResult(result: CachedAccountModels): CachedAccountModels {
+  const unknown: CachedAccountModels = {
+    credentialIdentity: result.credentialIdentity,
+    clientVersion: result.clientVersion,
+    expiresAt: 0,
+    models: new Set(),
+    confirmed: false,
+  };
+  retiredAccountModels.add(unknown);
+  return unknown;
+}
+
 /**
  * Direct-caller entries are evicted separately from main/Pool entries.
  *
@@ -522,7 +589,7 @@ function accountIdOfCacheKey(key: string): string {
  */
 function boundedCacheSet(accountId: string, value: CachedAccountModels): void {
   const key = cacheKeyFor(accountId, value.clientVersion);
-  accountModelsCache.delete(key);
+  if (accountModelsCache.get(key) !== value) deleteCachedAccountModels(key);
   accountModelsCache.set(key, value);
   const isDirect = (candidate: string): boolean =>
     accountIdOfCacheKey(candidate).startsWith(DIRECT_CALLER_ACCOUNT_PREFIX);
@@ -531,7 +598,7 @@ function boundedCacheSet(accountId: string, value: CachedAccountModels): void {
   // own older entries and never reaches another account's evidence.
   const ownKeys = [...accountModelsCache.keys()].filter(k => accountIdOfCacheKey(k) === accountId);
   for (const stale of ownKeys.slice(0, Math.max(0, ownKeys.length - MODEL_ROSTER_VERSIONS_PER_ACCOUNT_MAX))) {
-    accountModelsCache.delete(stale);
+    deleteCachedAccountModels(stale);
   }
 
   // Then bound the class by DISTINCT ACCOUNTS. Counting keys would let one account's versions
@@ -548,7 +615,7 @@ function boundedCacheSet(accountId: string, value: CachedAccountModels): void {
     for (const victim of accountsInOrder.slice(0, Math.max(0, accountsInOrder.length - MODEL_ROSTER_CACHE_MAX))) {
       if (victim === accountId) continue;
       for (const key of [...accountModelsCache.keys()]) {
-        if (accountIdOfCacheKey(key) === victim) accountModelsCache.delete(key);
+        if (accountIdOfCacheKey(key) === victim) deleteCachedAccountModels(key);
       }
     }
   };
@@ -655,16 +722,19 @@ function parseAccountModels(text: string): {
   models: ReadonlySet<string>;
   accessProgramsByModel: ReadonlyMap<string, CodexAvailableAccessPrograms>;
   availabilityNuxByModel: ReadonlyMap<string, { message: string }>;
+  capabilitiesByModel: ReadonlyMap<string, NativeRosterCapabilities>;
 } | null {
   try {
     const payload = JSON.parse(text) as { models?: unknown };
     if (!Array.isArray(payload.models)) return null;
     const accessProgramsByModel = new Map<string, CodexAvailableAccessPrograms>();
     const availabilityNuxByModel = new Map<string, { message: string }>();
+    const capabilitiesByModel = new Map<string, NativeRosterCapabilities>();
     const models = payload.models.flatMap(entry => {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
-      const row = entry as { slug?: unknown; supported_in_api?: unknown; visibility?: unknown; available_access_programs?: unknown; availability_nux?: unknown };
+      const row = entry as Record<string, unknown>;
       if (typeof row.slug !== "string" || row.supported_in_api !== true || row.visibility === "hide") return [];
+      if (BUILT_IN_NATIVE_OPENAI_MODELS.includes(row.slug)) capabilitiesByModel.set(row.slug, nativeRosterCapabilities(row));
       const nux = row.availability_nux;
       if (nux && typeof nux === "object" && !Array.isArray(nux)) {
         const message = (nux as { message?: unknown }).message;
@@ -683,7 +753,7 @@ function parseAccountModels(text: string): {
       }
       return [row.slug];
     });
-    return { models: new Set(models), accessProgramsByModel, availabilityNuxByModel,
+    return { models: new Set(models), accessProgramsByModel, availabilityNuxByModel, capabilitiesByModel,
       discoveredRows: validateDiscoveredNativeRows(payload.models) };
   } catch {
     return null;
@@ -698,6 +768,7 @@ function unconfirmedAccountModels(
 ): CachedAccountModels {
   return {
     credentialIdentity: credential.credentialIdentity,
+    credentialFingerprint: credentialFingerprint(credential),
     clientVersion,
     expiresAt: now + MODEL_ROSTER_FAILURE_TTL_MS,
     models: new Set(),
@@ -725,7 +796,8 @@ async function fetchAccountModels(
       Accept: "application/json",
     });
     if (credential.chatgptAccountId) headers.set("ChatGPT-Account-Id", credential.chatgptAccountId);
-    const response = await fetcher(codexModelsUrl(clientVersion), {
+    // A direct caller's own bearer is not a pool credential and keeps the process-wide route.
+    const response = await codexAccountFetch(credential.accountId.startsWith(DIRECT_CALLER_ACCOUNT_PREFIX) ? null : credential.accountId, { base: fetcher })(codexModelsUrl(clientVersion), {
       headers,
       redirect: "error",
       signal: controller.signal,
@@ -781,7 +853,9 @@ async function fetchAccountModels(
       models,
       accessProgramsByModel,
       availabilityNuxByModel,
+      capabilitiesByModel: parsed.capabilitiesByModel,
       confirmed: true,
+      credentialFingerprint: credentialFingerprint(credential),
     };
   } catch (error) {
     const provenance = isTimeoutError(error) || isTimeoutError(controller.signal.reason)
@@ -878,7 +952,7 @@ async function fetchDiscoveryRoster(
     const now = options.now ?? Date.now();
     const cached = discoveryEtags.get(credential.credentialIdentity);
     if (cached && now - cached.fetchedAt < DISCOVERY_ETAG_MAX_AGE_MS) headers.set("If-None-Match", cached.etag);
-    const response = await fetcher(codexModelsUrl(CODEX_ROSTER_DISCOVERY_CLIENT_VERSION), {
+    const response = await codexAccountFetch(credential.accountId.startsWith(DIRECT_CALLER_ACCOUNT_PREFIX) ? null : credential.accountId, { base: fetcher })(codexModelsUrl(CODEX_ROSTER_DISCOVERY_CLIENT_VERSION), {
       headers,
       redirect: "error",
       signal: controller.signal,
@@ -910,16 +984,17 @@ export function resetCodexNativeRosterDiscoveryForTests(): void {
   discoveryEtags.clear();
 }
 
+function credentialFingerprint(credential: { accessToken: string; chatgptAccountId?: string }): string {
+  // Token-only roster requests omit the account header, just as the Direct transport does.
+  return createHash("sha256").update(credential.accessToken).update("\0").update(credential.chatgptAccountId ?? "").digest("hex");
+}
+
 function directCallerCredential(headers: Headers): CodexModelEntitlementCredentialSnapshot | null {
   const match = /^Bearer\s+(\S+)$/i.exec(headers.get("authorization")?.trim() ?? "");
   if (!match) return null;
   const accessToken = match[1]!;
   const chatgptAccountId = headers.get("chatgpt-account-id")?.trim() ?? "";
-  const fingerprint = createHash("sha256")
-    .update(accessToken)
-    .update("\0")
-    .update(chatgptAccountId)
-    .digest("hex");
+  const fingerprint = credentialFingerprint({ accessToken, chatgptAccountId });
   return {
     accountId: `${DIRECT_CALLER_ACCOUNT_PREFIX}${fingerprint}`,
     accessToken,
@@ -935,16 +1010,26 @@ async function modelsForCredential(
   clientVersion: string,
   trustedClientVersion: string,
   credentialMutationEpoch?: number,
+  exactFingerprint?: string,
 ): Promise<CachedAccountModels> {
+  // A native-main token may rotate without changing its workspace ID. Distinguish
+  // those bearers for cache hits and in-flight lookups, including ordinary catalog reads.
+  const nativeMain = credential.accountId === MAIN_CODEX_ACCOUNT_ID;
+  const requiredFingerprint = exactFingerprint ?? (nativeMain ? credentialFingerprint(credential) : undefined);
   const cached = accountModelsCache.get(cacheKeyFor(credential.accountId, clientVersion));
   if (
     cached
     && cached.credentialIdentity === credential.credentialIdentity
+    && (!requiredFingerprint || cached.credentialFingerprint === requiredFingerprint)
     && cached.expiresAt > now
   ) return cached;
 
+  const fence = accountModelsFlightFences.get(credential.accountId)
+    ?? { invalidationGeneration: 0, pending: 0 };
+  const invalidationGeneration = fence.invalidationGeneration;
   const flightKey = `${credential.accountId}\u0000${credential.credentialIdentity}\u0000${clientVersion}`
-    + (credentialMutationEpoch === undefined ? "" : `\u0000${credentialMutationEpoch}`);
+    + (credentialMutationEpoch === undefined ? "" : `\u0000${credentialMutationEpoch}`)
+    + `\u0000${invalidationGeneration}` + (requiredFingerprint ? `\u0000${requiredFingerprint}` : "");
   const existing = accountModelsFlights.get(flightKey);
   if (existing) return existing;
 
@@ -977,19 +1062,40 @@ async function modelsForCredential(
       confirmed: false,
     };
   }
+  accountModelsFlightFences.set(credential.accountId, fence);
+  fence.pending += 1;
   const flight = fetchAccountModels(credential, fetcher, now, clientVersion)
     .then(result => {
-      if (
-        currentCredentialIdentity(credential.accountId) === credential.credentialIdentity
-        && (credentialMutationEpoch === undefined
-          || codexCredentialMutationEpoch() === credentialMutationEpoch)
-      ) {
+      if (accountModelsFlightFences.get(credential.accountId) !== fence
+        || fence.invalidationGeneration !== invalidationGeneration) {
+        return retiredAccountModelsResult(result);
+      }
+      if (credentialMutationEpoch !== undefined && codexCredentialMutationEpoch() !== credentialMutationEpoch) {
+        return nativeMain ? retiredAccountModelsResult(result) : result;
+      }
+      if (nativeMain) {
+        // A separate Codex process can replace auth.json without advancing this process's epoch.
+        // Reacquire the short read fence at publication; never hold it across the roster request.
+        const lease = tryAcquireNativeMainProfileClaim();
+        try {
+          const current = lease && credential.credentialIdentity === `main:${credential.chatgptAccountId}`
+            && currentMainBearerMatches(credential.accessToken, credential.chatgptAccountId, Date.now());
+          if (current) boundedCacheSet(credential.accountId, result);
+          else return retiredAccountModelsResult(result);
+        } finally { lease?.release(); }
+      } else if (currentCredentialIdentity(credential.accountId) === credential.credentialIdentity) {
         boundedCacheSet(credential.accountId, result);
       }
       return result;
     })
     .finally(() => {
       if (accountModelsFlights.get(flightKey) === flight) accountModelsFlights.delete(flightKey);
+      fence.pending -= 1;
+      // Keep old flights in the concurrency budget until they settle. Retire their fence only
+      // when none remain, so a post-invalidation flight cannot reuse an earlier generation.
+      if (fence.pending === 0 && accountModelsFlightFences.get(credential.accountId) === fence) {
+        accountModelsFlightFences.delete(credential.accountId);
+      }
     });
   accountModelsFlights.set(flightKey, flight);
   return flight;
@@ -1181,7 +1287,7 @@ export async function ensureCodexEntitlementFreshness(
       options.clientVersion,
       options.loadPersistedRuntime ?? loadPersistedCodexRuntime,
     );
-    const candidates = normalizedCandidateAccountIds(config);
+    const candidates = normalizedCandidateAccountIds(config).filter(id => !options.excludeAccountIds?.has(id));
     const mutationEpoch = codexCredentialMutationEpoch();
     // Same hoist as the denial pass: this prologue is synchronous and reads once per candidate.
     const identityOf = credentialIdentityResolver();
@@ -1303,6 +1409,7 @@ export async function resolveCodexModelEntitlements(
   config: Pick<OcxConfig, "codexAccounts">,
   options: CodexModelEntitlementResolveOptions = {},
 ): Promise<CodexModelEntitlementSnapshot> {
+  const mainReadEpoch = options.credentialMutationEpoch ?? codexCredentialMutationEpoch();
   const now = options.now ?? Date.now();
   const fetcher = options.fetcher ?? fetch;
   const clientVersion = resolveCodexEntitlementClientVersion(
@@ -1320,7 +1427,7 @@ export async function resolveCodexModelEntitlements(
   // real snapshot releases it as soon as the main token settles; this boundary
   // release keeps the guarantee when a seam snapshot never invokes it.
   options.releaseNativeMainCredentialLease?.();
-  const results = await Promise.all(credentials.map(async credential => ({
+  const capturedResults = await Promise.all(credentials.map(async credential => ({
     credential,
     result: await modelsForCredential(
       credential,
@@ -1331,11 +1438,20 @@ export async function resolveCodexModelEntitlements(
         null,
         options.loadPersistedRuntime ?? loadPersistedCodexRuntime,
       ),
-      options.credentialMutationEpoch,
+      credential.accountId === MAIN_CODEX_ACCOUNT_ID ? mainReadEpoch : options.credentialMutationEpoch,
     ),
   })));
-  return {
+  // A sibling fetch may have kept this snapshot pending after another account was invalidated.
+  const results = capturedResults.map(({ credential, result }) => ({
+    credential,
+    result: retiredAccountModels.has(result) ? retiredAccountModelsResult(result) : result,
+  }));
+  const snapshot: CodexModelEntitlementSnapshot = {
     modelsByAccount: new Map(results.map(({ credential, result }) => [credential.accountId, result.models])),
+    capabilitiesByAccount: new Map(results.flatMap(({ credential, result }) => (
+      result.confirmed && result.capabilitiesByModel
+        ? [[credential.accountId, result.capabilitiesByModel] as const] : []
+    ))),
     accessProgramsByAccount: new Map(results.flatMap(({ credential, result }) => (
       result.confirmed && result.accessProgramsByModel
         ? [[credential.accountId, result.accessProgramsByModel] as const] : []
@@ -1350,6 +1466,8 @@ export async function resolveCodexModelEntitlements(
     confirmedAccountIds: new Set(results.flatMap(({ credential, result }) => result.confirmed ? [credential.accountId] : [])),
     credentialIdentities: new Map(results.map(({ credential }) => [credential.accountId, credential.credentialIdentity])),
   };
+  snapshotAccountModels.set(snapshot, capturedResults.map(({ result }) => result));
+  return snapshot;
 }
 
 function codexModelEntitlementStateForRoster(
@@ -1380,6 +1498,99 @@ export function codexModelEntitlementStateForAccount(
     snapshot.clientVersionByAccount?.get(accountId),
     modelId,
   );
+}
+
+/** Roster discovery can omit credentials, so a pool refusal speaks only for the accounts it checked. */
+export function modelGrantRefusalMessage(
+  snapshot: CodexModelEntitlementSnapshot | undefined,
+  modelId: string | undefined,
+  accountId?: string,
+): string {
+  if (accountId !== undefined) {
+    return snapshot && modelId && codexModelEntitlementStateForAccount(snapshot, accountId, modelId) === "denied"
+      ? "Selected Codex account does not support this model"
+      : "OpenCodex could not confirm access to this model for the selected Codex account. Check its model list.";
+  }
+  if (snapshot && modelId && snapshot.modelsByAccount.size > 0
+    && [...snapshot.modelsByAccount.keys()].every(id => codexModelEntitlementStateForAccount(snapshot, id, modelId) === "denied")) {
+    return "None of the checked Codex account model lists include this model.";
+  }
+  return "OpenCodex could not confirm access to this model for an eligible Codex account. Check the account model lists.";
+}
+
+type StoredDaybreakIdentity = Pick<CodexModelEntitlementCredentialSnapshot, "accountId" | "credentialIdentity">;
+
+/** Recheck the current roster and credential after pacing/backoff, without fetching or refreshing a token. */
+export function daybreakGrantStillCurrent(
+  headers: Headers, model: string, stored?: StoredDaybreakIdentity,
+  now = Date.now(), version = resolveCodexEntitlementClientVersion(),
+): boolean {
+  const credential = directCallerCredential(headers);
+  if (!credential) return false;
+  const source = stored ?? credential;
+  const roster = accountModelsCache.get(cacheKeyFor(source.accountId, version));
+  if (!roster?.confirmed || roster.expiresAt <= now || roster.credentialIdentity !== source.credentialIdentity
+    || roster.credentialFingerprint !== credentialFingerprint(credential) || !roster.models.has(DAYBREAK_BLUE_ALIAS)
+    || !roster.models.has(model) || !roster.accessProgramsByModel?.get(model)?.cyber?.includes("daybreak_blue")) return false;
+  if (!stored) return true;
+  if (stored.accountId === MAIN_CODEX_ACCOUNT_ID) {
+    const lease = tryAcquireNativeMainProfileClaim();
+    if (!lease) return false;
+    try { return currentMainBearerMatches(credential.accessToken, credential.chatgptAccountId, now); }
+    finally { lease.release(); }
+  }
+  const record = readCodexAccountRecord(stored.accountId);
+  return !!record?.credential && record.deletedAt == null && record.credential.expiresAt > now
+    && record.credential.accessToken === credential.accessToken && record.credential.chatgptAccountId === credential.chatgptAccountId
+    && `pool:${record.generation}:${credential.chatgptAccountId}` === stored.credentialIdentity;
+}
+
+/** Check the exact token/account pair that will be sent, including a caller-owned Direct credential. */
+export async function resolveCredentialDaybreakModel(
+  headers: Headers,
+  preferred?: string,
+  options: Pick<CodexModelEntitlementResolveOptions, "fetcher" | "now" | "clientVersion"> & {
+    stored?: StoredDaybreakIdentity;
+  } = {},
+): Promise<string> {
+  const mainReadEpoch = options.stored?.accountId === MAIN_CODEX_ACCOUNT_ID ? codexCredentialMutationEpoch() : undefined;
+  const credential = directCallerCredential(headers);
+  if (!credential) return selectCodexDaybreakModel([], preferred);
+  const version = resolveCodexEntitlementClientVersion(options.clientVersion);
+  const exact = options.stored ? { ...credential, ...options.stored } : credential;
+  const fingerprint = credentialFingerprint(credential);
+  const roster = await modelsForCredential(exact, options.fetcher ?? fetch, options.now ?? Date.now(),
+    version, version, mainReadEpoch, fingerprint);
+  if (roster.credentialFingerprint !== fingerprint || retiredAccountModels.has(roster)) return selectCodexDaybreakModel([], preferred);
+  return selectCodexDaybreakModel(rosterDaybreakModels(roster), preferred);
+}
+
+/** Settings-only projection. Do not fetch, refresh tokens or expose a past caller's Direct roster. */
+export function cachedCodexDaybreakModelOptions(config: OcxConfig): string[] {
+  const provider = config.providers.openai;
+  if (!provider || provider.disabled) return [];
+  const accounts = new Set(candidateAccountIds(config));
+  const pool = provider.codexAccountMode !== "direct";
+  const currentIdentity = credentialIdentityResolver();
+  const result = new Set<string>();
+  const now = Date.now();
+  const version = resolveCodexEntitlementClientVersion();
+  for (const [key, entry] of accountModelsCache) {
+    const accountId = accountIdOfCacheKey(key);
+    if (!accounts.has(accountId) || !entry.confirmed || entry.expiresAt <= now || entry.clientVersion !== version
+      || config.pausedCodexAccountIds?.includes(accountId)) continue;
+    const main = accountId === MAIN_CODEX_ACCOUNT_ID;
+    if ((main && pool && config.codexPool?.poolOnly) || (!main && !pool)) continue;
+    const lease = main ? tryAcquireNativeMainProfileClaim() : undefined;
+    if (main && !lease) continue;
+    try {
+      if (currentIdentity(accountId) !== entry.credentialIdentity) continue;
+      for (const model of rosterDaybreakModels(entry)) result.add(model);
+    } finally {
+      lease?.release();
+    }
+  }
+  return sortCodexDaybreakModels(result);
 }
 
 /** Fail-closed entitlement check for a Direct request's own forwarded ChatGPT credential. */
@@ -1470,7 +1681,8 @@ export const ENTITLEMENT_PREFERRED_NATIVE_OPENAI_MODELS: ReadonlySet<string> = n
  * "no account is denied" with "no evidence exists" — both mean the same thing here, which is that
  * selection must be left exactly as it was.
  *
- * Only `denied` counts. `unknown` covers an unconfirmed account, a roster fetched under a client
+ * Roster absence counts only for the legacy preferred set; all registered ungated natives also
+ * read exact upstream refusals. `unknown` covers an unconfirmed account or a roster under a client
  * version too old to return the model, and an expired or credential-stale entry; none of those is
  * proof that the account lacks the model, and treating them as proof is how 2.36.0 removed
  * sol/terra/luna from accounts that owned them (#3022).
@@ -1480,7 +1692,7 @@ export function cachedDeniedCodexAccountIdsForModel(
   now = Date.now(),
   options: { excludeAccountIds?: ReadonlySet<string> } = {},
 ): ReadonlySet<string> | undefined {
-  if (!modelId || !ENTITLEMENT_PREFERRED_NATIVE_OPENAI_MODELS.has(modelId)) return undefined;
+  if (!modelId || !SUPPORTED_NATIVE_OPENAI_SLUGS.has(modelId) || ACCOUNT_GATED_NATIVE_OPENAI_MODELS.has(modelId)) return undefined;
   const denied = new Set<string>();
   const granted = new Set<string>();
   // One resolver for the whole pass: the loop below runs once per cached (account, client version)
@@ -1513,7 +1725,7 @@ export function cachedDeniedCodexAccountIdsForModel(
       modelId,
     );
     if (state === "granted") granted.add(accountId);
-    else if (state === "denied") denied.add(accountId);
+    else if (state === "denied" && ENTITLEMENT_PREFERRED_NATIVE_OPENAI_MODELS.has(modelId)) denied.add(accountId);
   }
   // The roster is not the only evidence, and on this path it is usually the weaker one. A cached
   // roster expires in five minutes and nothing on the flagship request path refetches it, so
@@ -1544,11 +1756,9 @@ export function cachedDeniedCodexAccountIdsForModel(
 /**
  * Record an authenticated upstream refusal as this account's own evidence about `modelId`.
  *
- * Scoped to {@link ENTITLEMENT_PREFERRED_NATIVE_OPENAI_MODELS} because that is the set whose
- * availability varies per account while the row stays visible, and it is the set
- * {@link cachedDeniedCodexAccountIdsForModel} will read back. A model outside it either has no
- * per-account variance or is gated by the fail-closed roster path, where an ordering preference
- * would change nothing.
+ * Every registered ungated native can learn this exact refusal, including configured and
+ * discovered models. Roster-absence ordering stays scoped to the legacy preferred set;
+ * newer models need an actual refusal, so a lagging roster cannot shrink their pool.
  *
  * The caller must have matched the exact allow-listed refusal body first. A status alone is not
  * admissible here: 400 covers every malformed request too, and remembering one of those as an
@@ -1565,13 +1775,17 @@ export function recordCodexModelDenialEvidence(
   now = Date.now(),
 ): void {
   if (!accountId || !modelId) return;
-  if (!ENTITLEMENT_PREFERRED_NATIVE_OPENAI_MODELS.has(modelId)) return;
+  if (!SUPPORTED_NATIVE_OPENAI_SLUGS.has(modelId) || ACCOUNT_GATED_NATIVE_OPENAI_MODELS.has(modelId)) return;
   // A caller that cannot name a credential generation records ACCOUNT-scoped evidence rather
   // than none. The one production context in that position is `main-pool`, whose credential
   // lives in `auth.json` and has no pool generation; discarding its refusals would revert
   // #4906 for the stored main login (#4952). Request-owned `main` never reaches here — its
   // `accountId` is null and the guard above returns.
-  recordObservedCodexModelDenial(accountId, modelId, typeof generation === "number" ? generation : undefined, now);
+  if (recordObservedCodexModelDenial(accountId, modelId, typeof generation === "number" ? generation : undefined, now)) {
+    // A cached grant predates this accepted refusal, on both initial and alternate sends.
+    // Keep later roster grants authoritative without letting a stale credential erase them.
+    invalidateCodexModelEntitlementsForAccount(accountId);
+  }
 }
 
 /** Drop the refusal evidence for a pair the account has just served successfully. */
@@ -1618,6 +1832,7 @@ export function cachedAvailableAccountGatedNativeModels(
 }
 
 export function isCodexModelEntitlementSnapshotCurrent(snapshot: CodexModelEntitlementSnapshot): boolean {
+  if (snapshotAccountModels.get(snapshot)?.some(result => retiredAccountModels.has(result))) return false;
   for (const [accountId, identity] of snapshot.credentialIdentities) {
     // Deliberately per-id, unlike the passes above. This is a fail-closed publication gate asking
     // whether a snapshot is STILL current, so the freshest possible answer per account is the
@@ -1631,10 +1846,12 @@ export function isCodexModelEntitlementSnapshotCurrent(snapshot: CodexModelEntit
 
 export function invalidateCodexModelEntitlementsForAccount(accountId: string | null | undefined): void {
   if (!accountId) return;
+  const fence = accountModelsFlightFences.get(accountId);
+  if (fence) fence.invalidationGeneration += 1;
   // Every version's entry for this account, since a credential change invalidates the
   // account's entitlement evidence regardless of which client version asked for it.
   for (const key of [...accountModelsCache.keys()]) {
-    if (accountIdOfCacheKey(key) === accountId) accountModelsCache.delete(key);
+    if (accountIdOfCacheKey(key) === accountId) deleteCachedAccountModels(key);
   }
   accountModelsMisses.delete(accountId);
 }
@@ -1642,6 +1859,9 @@ export function invalidateCodexModelEntitlementsForAccount(accountId: string | n
 export function resetCodexModelEntitlementCacheForTests(): void {
   accountModelsCache.clear();
   accountModelsFlights.clear();
+  accountModelsFlightFences.clear();
+  retiredAccountModels = new WeakSet();
+  snapshotAccountModels = new WeakMap();
   accountModelsMisses.clear();
   negativeCredentialMemo.clear();
   entitlementEnsureFlights.clear();

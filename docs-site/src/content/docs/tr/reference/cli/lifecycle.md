@@ -52,6 +52,8 @@ ocx start --socks5-off
 
 Gözetimsiz Link Child kapanma sinyalinde her yazmadan önce bağlantıyı doğrular ve dinleyiciyi bırakmadan önce yerel Codex ile yönetilen Grok ayarlarını geri yükler. Servis/Desktop, sibling, yeniden başlatma devri ve üst stop makbuzu ayarları korur. Kapanma sırasında yeniden başlatma `409 runtime_stopping` döndürür. Zorla sonlandırma sinyali atlayabilir; üst `ocx stop` geri yüklemesi yine gereklidir.
 
+Windows x64’te WMI eşleşen hizmet sarmalayıcısının sahibini bildirmezse OpenCodex, çalışan sürecin tanıtıcısı üzerinden Windows hesabını ve oluşturulma zamanını doğrulayabilir. Sahibi doğrulanamayan sarmalayıcı çalışmaya devam eder. Hata özellikle Görev Zamanlayıcı kaydını belirtiyorsa kaydı `ocx service status` ile inceleyin.
+
 Çalışan proxy'yi (PID'ye göre) durdurun, PID dosyasını kaldırın ve yerel Codex'i
 geri yükleyin. Yönetilen bir arka plan servisi kuruluysa `ocx stop` proxy'yi
 yeniden oluşturamaması için önce onu da durdurur. Web kontrol panelinin kenar çubuğundaki proxy kolunu sonuna kadar çekmek aynı eylemi (`POST /api/stop`) Windows Görev Zamanlayıcı dışındaki tüm arka uçlarda çalıştırır: orada görev bittikten sonra sarmalayıcı proxy'yi yeniden başlatabilir, bu yüzden panel `respawnable_service` ile reddeder, hiçbir şeyi değiştirmez ve `ocx stop` çalıştırmanızı ister.
@@ -108,6 +110,8 @@ Bu, geniş kapsamlı ve yıkıcı bir yeniden etiketlemedir: kullanıcı iletisi
 `opencodex` olarak etiketlenmiş her thread `openai` olarak değiştirilir, `exec` değeri `cli`
 olarak normalleştirilir ve event marker ayarlanır. Geçerli dedicated-provider geçmişi de kapsama
 dahildir. Durumu yedekleyin ve yalnızca bu kapsamın tamamını istiyorsanız çalıştırın.
+
+Bir konuşmanın geçmişi yalnızca `.jsonl.zst` biçiminde bulunuyorsa, son kaydın sonunda satır sonu karakteri yoksa veya dosyanın sonundan en fazla 16 MiB okunduğunda son kayıtların biçimi belirlenemiyorsa ön denetim `history_rollout_uninspectable` hatası verir ve etiketleme başlamadan komut durur. Mevcut dosyaları yerinde bırakın. Bu komut mobil uygulamanın konuşma dizinini yeniden oluşturmaz.
 
 ### `ocx recover-history --ocx-compaction <thread-id> --yes`
 
@@ -237,6 +241,16 @@ saniyeleri kabul eder. CLI JSON, `status`'un `ready`, `pending`, `failed` veya
 için 0; hazır değil, beklemede, başarısız, zaman aşımı veya erişilemez için 1;
 ve geçersiz bağımsız değişkenler için 64'tür.
 
+Proxy başlatılırken Codex ana dizininin bulunamadığı bildirilirse Codex’i bir kez açın veya `CODEX_HOME` değişkenini Codex’in daha önce hazırladığı dizine ayarlayın. Ardından `ocx sync` komutunu çalıştırın. Başarılı bir eşitleme yönlendirmeyi düzeltir, ancak `failed` durumu çalışan sürecin başlangıç sonucunu göstermeye devam eder. Proxy’yi yeniden başlatın ve yeni sürecin hazır olup olmadığını `ocx ready` ile kontrol edin.
+
+CLI ile yönetilen hizmet için kayıtlı `CODEX_HOME` ve `OPENCODEX_HOME` değerlerini kullanın. Eski hizmet tanımında bu yollar yoksa aynı ayarlarla bir kez `ocx service repair` çalıştırın. Gerekirse Codex ana dizinini hazırlayın, `ocx sync` komutunu çalıştırın ve hizmeti yeniden başlatın. Proxy’yi masaüstü uygulaması yönetiyorsa uygulamadan yeniden başlatın.
+
+CLI hizmetini mevcut başka bir Codex ana dizinine taşımak için ilk ayarlarla `ocx service uninstall` çalıştırın. Hizmet kaldırıldığı halde yerel Codex yapılandırması geri yüklenemediyse bildirilen hatayı giderip aynı ayarlarla `ocx restore` çalıştırın.
+
+Windows’ta geri yükleme başarısız olup bekleyen bir temizlik kaydı bırakırsa dizinleri değiştirmeden önce hizmetin sahibi olan kurulumda ilk dizin ayarlarıyla `ocx stop` çalıştırın. Bu kayıt dururken `ocx update` paketi değiştirmeyi reddeder.
+
+Kaldırma ve geri yükleme başarılı olunca `OPENCODEX_HOME` değerini koruyun, yeni `CODEX_HOME` değerini seçin ve ilk kurulumdaki arka uç ve seçeneklerle `ocx service install` çalıştırın. Yeni ayarlarla `ocx sync` çalıştırıp `ocx ready` ile durumu kontrol edin. Başlatma başarısızsa yukarıdaki kurtarma adımlarını uygulayın.
+
 ### `ocx doctor`
 
 Salt okunur ortam ve bağlantı tanılamalarını çalıştırın: durum yolları ve dosya
@@ -256,13 +270,13 @@ Doctor asla kimlik bilgilerini değiştirmez veya onarımlar uygulamaz.
 
 ## Katalog senkronizasyonu
 
-### `ocx sync [--expect-link <linkId> | --expect-hub-key <apiKeyId>] [--local-only] [--json] [--restart-codex] [--restart-app-server-only]` <span id="ocx-sync---restart-codex---restart-app-server-only"></span>
+### `ocx sync [--expect-link <linkId> | --expect-hub-key <apiKeyId>] [--local-only] [--json] [--restart-codex] [--restart-app-server-only] [--child <linkId>]... [--restart-children[=app-server] | --restart-children=codex --yes]` <span id="ocx-sync---restart-codex---restart-app-server-only"></span>
 
-Remote Link Home üzerinde güncel katalog başarıyla kaydedildikten sonra `ocx sync`, uygun bağlı Child makineleri de eşitler. `--local-only` bu dağıtımı kapatır. `--json`, Home sonucunu ve her Child durumunu içeren tek bir `ocx.sync.fanout/1` belgesi yazdırır; atlanan Child için neden de belirtilir. Home'un kendi sıfırdan farklı çıkış kodu değiştirilmeden döndürülür. Home başarılı olduğunda dağıtım sırasında bağlı bir Child atlanırsa, hata verir veya zaman aşımına uğrarsa ya da bağlantı deposu okunamazsa çıkış kodu 6 üretilir. İstemci tarafından başlatılan bağlantılar ve `--local-only` gibi kasıtlı atlamalar önceki davranışı korur; atlanan bağlı Child için `hint` alanında bir öneri verilir. Metin kipindeki okunamayan depo hatası dosya yolu içermez. Kod 7, sürmekte olan bir güncelleme için ayrılmıştır. JSON kipinde Home eşitlemesi hata fırlatırsa stdout yine tek sonuç belgesi içerir ve stderr güvenli biçimde gösterilen bir tanı verir.
+Remote Link Home üzerinde güncel katalog başarıyla kaydedildikten sonra `ocx sync`, uygun bağlı Child makineleri de eşitler. `--local-only` bu dağıtımı kapatır. `--json`, Home sonucunu ve her Child durumunu içeren tek bir `ocx.sync.fanout/1` belgesi yazdırır; atlanan Child için neden de belirtilir. Home'un kendi sıfırdan farklı çıkış kodu değiştirilmeden döndürülür. Home başarılı olduğunda dağıtım sırasında bağlı bir Child atlanırsa, hata verir veya zaman aşımına uğrarsa ya da bağlantı deposu okunamazsa çıkış kodu 6 üretilir. İstemci tarafından başlatılan bağlantılar ve `--local-only` gibi kasıtlı atlamalar önceki davranışı korur; atlanan bağlı Child için `hint` alanında bir öneri verilir. Metin kipindeki okunamayan depo hatası dosya yolu içermez. Kod 7, sürmekte olan bir güncelleme için ayrılmıştır. JSON kipinde Home eşitlemesi hata fırlatırsa stdout yine tek sonuç belgesi içerir ve stderr güvenli biçimde gösterilen bir tanı verir. `--child` ile dışarıda bırakılan bağlantılar (`not-selected`) ve bir Child işlemi tarafından tutulan Child'lar (`child-busy`) da kasıtlı atlamalardır ve çıkış kodu 6 üretmez. İstenen bir Child yeniden başlatması kesin olarak gerçekleşmediğinde çıkış kodu 6 üretilir.
 
-Dağıtım, bir Child üzerinde Codex uygulamasının veya app-server'ın yeniden başlatılmasını asla istemez. Bunun için GOAT kullanın, tam `ocx` Child üzerinde `ocx sync --restart-codex` çalıştırın veya hafif `ocx-child` makinelerinde Codex masaüstü uygulamasını ve `app-server` süreçlerini ayrıca yeniden başlatın. Bununla birlikte Child'ın sabitlenmiş eşitlemesi, değişen Home ayarlarını uyguladıktan sonra kendi OpenCodex istemci çalışma zamanını yeniden başlatabilir. Home zaman aşımında yerel SSH işlemini durdursa bile başlamış bir uzak eşitleme Child üzerinde devam edebilir.
+Dağıtım, `--restart-children` (app-server süreçleri) veya `--restart-children=codex --yes` (Codex masaüstü uygulaması; canlı konuşmaları sonlandırır ve o makinede oturum açılmış bir masaüstü oturumu gerektirir) verilmedikçe bir Child üzerinde Codex yeniden başlatması istemez. Home seçilen her Child'ı önce eşitler, o Child'ın etkinliğini yeniden okur ve ancak ondan sonra yeniden başlatmayı ikinci bir sabitlenmiş eşitlemeyle gönderir. O anda bir model isteği aktaran Child (`restart-skipped:link-active`), etkinliği okunamayan Child (`restart-skipped:activity-unknown`), Windows Child'lar (`restart-skipped:windows`) ve `ocx-child` (`restart-unsupported:ocx-child`) için eşitlemeyi değil yalnızca yeniden başlatmayı atlar ve çıkış kodu 6 ile çıkar. Child türü kaydedilmemiş bir bağlantı ikinci eşitlemede yeniden başlatma bayrağını yine alır; Home onun `ocx-child` çalıştırdığını bu şekilde öğrenir ve `ocx-child` bayrağı yok sayar. Yeniden başlatma gönderilemediyse veya gönderildi ama sonucu bilinmiyorsa Child satırı `restart-not-run` ya da `restart-result-unknown` olur ve çıkış kodu yine 6'dır. `ocx link restart-codex` için olduğu gibi bu koruma en iyi çaba esaslıdır: etkinlik okuması ile yeniden başlatma arasında başlayan bir istek yine de sonlandırılabilir. `--child <linkId>` (tekrarlanabilir) dağıtımı yalnızca bu bağlantılarla sınırlar; diğerleri `not-selected` olarak bildirilir. `ocx link update` gibi bir Child işlemiyle meşgul olan Child, `child-busy` olarak atlanır. Bununla birlikte Child'ın sabitlenmiş eşitlemesi, değişen Home ayarlarını uyguladıktan sonra kendi OpenCodex istemci çalışma zamanını yeniden başlatabilir. Home zaman aşımında yerel SSH işlemini durdursa bile başlamış bir uzak eşitleme Child üzerinde devam edebilir.
 
-> **Remote Link Child:** Tam `ocx` Child makinelerinde `ocx sync` Home'un Codex ayarlarını da uygular ve istemci çalışma zamanı bu uygulamadan önce başlamışsa yeniden başlatır; yeniden başlatma başarısız olursa önceki çalışma zamanı hizmet vermeye devam eder ve komut sıfırdan farklı bir kodla çıkar. Hafif `ocx-child` makinelerinde `ocx-child sync`, röle çalışmıyorsa `ocx-child serve` sürecini başlatır, `runtimeStartedAt < lastApplyAt` olduğunda yeniler ve `stale` olmayan eşitlemelerde en iyi çabayla parite bildirir (yenileme başarısız olursa önceki röle durdurulmuş olarak sıfırdan farklı kodla çıkar; Codex masaüstü uygulaması ve uzun ömürlü `app-server` süreçleri gerekirse ayrıca yeniden başlatılmalıdır). Child üzerindeki `ocx status --json` (veya `ocx-child status --json`) ile Home üzerindeki `ocx link status --json` alanları için [Remote Link apply parity](/reference/cli/lifecycle/#remote-link-apply-parity) (İngilizce) bölümüne bakın. Home üzerinde `ocx link check (--link-id <id> | --all)`, Home'un eklediği her Child'ın kurulu sürümünü ve güncelleme yolunu SSH üzerinden `ocx update --plan` ile okur (Child başına 60 saniye, kurulumu değiştirmez); `ocx link status --json` her satıra bir `child` bloğu ekler. Bkz. [Child install, catalog and activity](/guides/remote-link/#child-install-catalog-and-activity) (İngilizce).
+> **Remote Link Child:** Tam `ocx` Child makinelerinde `ocx sync` Home'un Codex ayarlarını da uygular ve istemci çalışma zamanı bu uygulamadan önce başlamışsa yeniden başlatır; yeniden başlatma başarısız olursa önceki çalışma zamanı hizmet vermeye devam eder ve komut sıfırdan farklı bir kodla çıkar. Hafif `ocx-child` makinelerinde `ocx-child sync`, röle çalışmıyorsa `ocx-child serve` sürecini başlatır, `runtimeStartedAt < lastApplyAt` olduğunda yeniler ve `stale` olmayan eşitlemelerde en iyi çabayla parite bildirir (yenileme başarısız olursa önceki röle durdurulmuş olarak sıfırdan farklı kodla çıkar; Codex masaüstü uygulaması ve uzun ömürlü `app-server` süreçleri gerekirse ayrıca yeniden başlatılmalıdır). Child üzerindeki `ocx status --json` (veya `ocx-child status --json`) ile Home üzerindeki `ocx link status --json` alanları için [Remote Link apply parity](/reference/cli/lifecycle/#remote-link-apply-parity) (İngilizce) bölümüne bakın. Home üzerinde `ocx link check (--link-id <id> | --all)`, Home'un eklediği her Child'ın kurulu sürümünü ve güncelleme yolunu SSH üzerinden `ocx update --plan` ile okur (Child başına 60 saniye, kurulumu değiştirmez); `ocx link status --json` her satıra bir `child` bloğu ekler. Bkz. [Child install, catalog and activity](/guides/remote-link/#child-install-catalog-and-activity) (İngilizce). `ocx link sync`, `ocx link restart-codex --yes` ve `ocx link update --yes` bu Child'larda eşitleme, Codex yeniden başlatma ve güncelleme işleri çalıştırır ve `ocx.link.child-job/1` belgesini yazdırır; bkz. [Operating Children from the Home](/guides/remote-link/#operating-children-from-the-home) (İngilizce). `ocx link policy`, Home'un Child politikasını okur veya değiştirir; otomatik katalog dağıtımı varsayılan olarak açıktır ve Home kataloğu değiştiğinde uygun Child'ları SSH üzerinden eşitler; bkz. [Automatic catalog fan-out and the Child policy](/guides/remote-link/#automatic-catalog-fan-out-and-the-child-policy) (İngilizce).
 
 Açıkça istenen yeniden başlatma, katalog ve önbellek baytları değişmese bile `config.toml` değişikliği başarıyla kaydedildikten sonra da çalışır. Yalnızca yapılandırmayı işleyen bir işlem değişiklik yapmadığında, reddedildiğinde, ön kontrolde kaldığında veya yazma geri alındığında yeniden başlatma tetiklenmez. Yeniden başlatma bayrağı olmadan sync, Codex’i otomatik olarak yeniden başlatmaz.
 
@@ -354,6 +368,12 @@ kullanır. Bu, değiştirilebilir bir PATH shim'inin sonraki bir yeniden başlat
 ve yapılandırılmış proxy ortamını almasını engeller. Sürüm yöneticili bir kurulumu yükselttikten sonra,
 servisi yeniden başlatmadan önce bu yolları tazelemek için `ocx service repair` komutunu çalıştırın.
 
+macOS aracısı, varsayılan daemon sınıfının CPU ve I/O kısıtlamalarından kaçınmak ve yük altında sağlık denetimlerine yanıt verebilmek için `ProcessType=Interactive` kullanır. Mevcut bir kurulumu yükselttikten sonra bu politikayı da uygulamak için `ocx service repair` çalıştırın.
+
+Yüklenmesi doğrulanmamış bir tanım, belirteç değişse bile sonraki onarıma kadar beklemede kalır. Kayıt yalnızca ilk launchd durum denetimi yapılabiliyorsa yeniden denenir; grafik oturum açılması gerekebilir. Başarıyla oluşturulmuş ilk yedek, bootstrap kabul edilip eşleşen iş doğrulanana kadar korunur. Yedekleme eldeki imkânlarla yapılır; yeni kurulumun önceki tanımı yoktur.
+
+İlk launchd durum denetimi yapılamıyorsa repair, yeni plist veya yedek yazmadan işlemi reddeder. Değişen tanımın bootstrap işlemi reddedilir ve durum denetlenebiliyorsa önceki tanımı geri yükleme denenir. Bootstrap işleminden hemen sonraki denetim durumu okuyamıyorsa yeniden çıkarma veya geri yükleme yapılmaz: kabul edilen bootstrap doğrulanmamış yeniden yükleme uyarısı verir, reddedilen ise başarısız olur. Değişmemiş bir tanımda kurtarma kickstart işlemi başarılı olsa bile sonraki durum denetimi yapılamıyorsa iş yeniden çıkarılabilir. Yeniden denemeden önce `launchctl print gui/$(id -u)/com.opencodex.proxy` ile inceleyin. Yeni kurulum sahipsiz kurtarma dosyalarını, tam kaldırma ise plist olmasa da bu dosyaları siler. Yeni kurulumun kurtarma dosyası temizliği, bekleme işaretçisi silme ve kaldırma temizliği yalnızca zaten bulunmayan dosyaları yok sayar. Bu adımlardaki diğer hatalar başarısızlık olarak bildirilir ve kurulum durumu silinmez. Doğrulanmış onarım kurulum durumunu yazdıktan sonra `.prev` yedeğinin silinmesi eldeki imkânlarla yapılır; bu silme hatası onarımın başarılı sonucunu değiştirmez.
+
 Bu değişiklikten önce kurulan tanımlar hâlâ eski sürümlü yolları taşır ve kendilerini taşıyamaz —
 eski yürütülebilir dosya silindiğinde, onu düzeltecek hiçbir opencodex kodu çalışmaz. Yükseltmeden
 sonra bir kez `ocx service repair` çalıştırın. Bundan sonra Linux servis başlatmaları başlatıcıyı
@@ -366,7 +386,7 @@ ve hiçbir şeyi değiştirmeyen bir repair hiçbir şeyi yeniden yüklemez. Bun
 | Alt komut | Eylem |
 | --- | --- |
 | none | Servis yoksa kurup başlatın; varsa mevcut servise `repair` uygulayın. Sağlıklı bir Windows Task Scheduler tanımı yeniden kullanılır; eski bir tanım yeniden kaydedilebilir ve yükseltme gerektirebilir. |
-| `install` | Servisi oluşturun ve başlatın. Kaydeder, bu da Windows'ta yükseltme gerektirir. |
+| `install` | Servisi oluşturur ve başlatır. Windows Görev Zamanlayıcısı yeni görevi önce mevcut izinlerle kaydetmeyi dener. |
 | `repair` | Kurulu bir servisi yerinde yenileyin. macOS'ta yönetici yalnızca bir şey değiştiğinde yeniden yüklenir; böylece sağlıklı, değişmemiş bir iş çalışmaya devam eder ve yenileme bir kesinti olmaz. Linux ve Windows'ta servis yeniden başlatılır; sağlıklı bir Windows Task Scheduler tanımı yeniden kullanılır, eski bir tanım ise yeniden kaydedilebilir ve yükseltme gerektirebilir. |
 | `restart` | Aynı yenileme ve her platformda garantili yeniden başlatma. macOS'ta değişmemiş, zaten yüklü bir iş yerinde kickstart edilir. `repair` komutunun takma adı değildir. |
 | `start` | Kurulu bir servisi başlatın. |
@@ -446,19 +466,14 @@ OpenCodex proxy erişilebilirliğinden ayrı olarak bildirir. Yerelleştirilmiş
 `schtasks` tablosunu yazdırmaz, bu nedenle özet Windows kod sayfaları arasında
 okunabilir kalır.
 
-Windows'ta Görev Zamanlayıcı girdisini oluşturmak yükseltme gerektirir. Tanınan
-yerelleştirilmiş erişim reddedildi metni mevcut rehberlik yolunu korur. Bu metin
-okunamıyorsa geri dönüş `/create /tn opencodex-proxy /xml <bos-olmayan-yol> /f`
-sahip olunan komut şeklini, durum 1'i ve onaylanmış yükseltilmemiş bir belirteci
-gerektirir; kontrol panelinin Başlangıç Güvenliği eylemi daha sonra UAC'yi
-otomatik olarak isteyebilir. Bu geri dönüş belirteç durumunu belirleyemezse
-orijinal zamanlayıcı hatasını korur. Yabancı görevler ve işlemler asla otomatik
-yükseltme işaretçisini yayamaz. Kontrol paneli UAC istemini onaylayın veya
-yükseltilmiş bir PowerShell penceresinde `ocx service install`'ı yeniden
-çalıştırın.
+Windows Görev Zamanlayıcı ile yeni bir kurulumda CLI önce görevi mevcut izinlerle kaydetmeyi dener. Erişim reddedilirse yönetici olarak açılmış PowerShell'de `ocx service install --scheduler` komutunu çalıştırın veya `ocx service install --scheduler --allow-uac` ile Windows'un yükseltme onayı istemesine izin verin. Seçenek belirtilmezse kayıt sırasında veya başarısız bir kurulumun temizliği sırasında UAC istemi açılmaz. Geri alma sırasında görev silinmeye çalışılırsa ve sonuç doğrulanabilirse CLI görevin hâlâ kayıtlı olup olmadığını bildirir. Kurulum başarısız olursa yeniden denemeden önce `ocx service status` ile durumu kontrol edin. Bu seçenek yalnızca Görev Zamanlayıcı için açıkça verilen `service install` komutuyla kullanılabilir. Yükseltme onay gerektirir ve kurulum yine de başarısız olabilir.
 
-OpenCodex zamanlayıcı görevinin kesinlikle bulunmadığı yeni bir kurulum için UAC
-onayı artık yükleyici mevcut herhangi bir proxy'yi durdurmadan önce gerçekleşir.
+Windows Görev Zamanlayıcı'da OpenCodex görevi yoksa görev `/f` kullanılmadan kaydedilir. `ocx service install` tanıdığı bir erişim reddini UAC istemi açmadan bildirir. Kontrol panelinde Görev Zamanlayıcı için **Yükle** seçildiğinde `ocx service install --allow-uac` çalışır. Böylece Windows kayda izin vermezse CLI yetki yükseltme isteyebilir.
+
+OpenCodex kendi mevcut görevini `/f` ile değiştirirken işlemin yükseltilmiş yetkiyle çalışmadığını doğrularsa çıkış kodu 1'i de erişim reddi olarak yorumlayabilir. Kontrol panelinin yükseltilmiş yetkiyle ayrıca yeniden deneme davranışı yalnızca **Yükle** için geçerlidir. **Onar** gerektiğinde yetki yükseltmeyi kendi içinde yönetir.
+
+OpenCodex görevinin bulunmadığı doğrulandığında, mevcut proxy durdurulmadan önce
+görev kaydedilir ve gerekirse UAC onayı alınır.
 Görev çalıştırılmadan kaydedilir; yalnızca kayıt başarılı olduktan sonra
 OpenCodex eski dinleyiciyi durdurur, servis varlıklarını yayınlar ve zamanlanmış
 görevi başlatır. Bu nedenle UAC'yi iptal etmek veya reddetmek çalışan proxy'yi
@@ -565,6 +580,8 @@ Windows bu yalnızca Unix denetimini açıkça atlar. Bir arıza tepsi ve proxy 
 başlatılır, ön plan kurulumu ise sonraki adım olarak `ocx start` yazdırır.
 Kontrol paneli güncelleme kayıtları kalıcı hale getirilmeden önce
 profil/önbellek yollarını ve UID/GID değerlerini maskeler.
+
+Önizleme sürümleri `X.Y.Z-preview.<date>` veya `X.Y.Z-preview.<date>.<attempt>` biçiminde adlandırılır, örneğin `2.100.6-preview.20261119.1`; deneme, o tarihteki yayınları numaralandırır. preview kanalında önizlemeler önce temel sürüme, sonra tarihe, sonra denemeye göre sıralanır ve denemesi olmayan bir sürüm deneme 0 sayılır. Her iki kanalda da kararlı bir sürüm, bir önizleme kurulumuna yalnızca temel sürümü önizlemeninkinden yüksekse önerilir ve kararlı kanal hiçbir zaman önizleme önermez. Bu kurallar güncelleme denetimleri, bildirimler ve panodaki güncelleme önerisi için geçerlidir. `ocx update` ise seçilen etiketin gösterdiği sürüm kurulu sürümden farklı olduğunda onu kurar; bu yüzden bir önizleme kurulumunda `ocx update --tag latest`, temel sürümü daha yüksek olmasa bile güncel kararlı sürüme geçer.
 
 ```bash
 ocx update

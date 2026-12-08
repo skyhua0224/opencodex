@@ -1,5 +1,8 @@
 import { parseStrictSemver } from "../lib/strict-semver";
 
+/** Where the desktop app's Debian package installs the CLI (DEB_CLI_PATH in src/update/deb-ownership.ts). */
+export const CHILD_DEB_CLI_PATH = "/usr/bin/ocx";
+
 /**
  * The Home's own copy of the Child's update.orchestrated/1 contract (src/update/orchestrated-plan.ts,
  * orchestrated-outcome.mjs, orchestrated-admission.mjs, orchestrated-entry.ts). Pure and strict: a document with another
@@ -114,8 +117,12 @@ export function parseChildUpdateResult(payload: string): ContractParse<ChildUpda
 
 const GOAT_PATHS = ["/.local/share/goat/opencodex/", "\\.local\\share\\goat\\opencodex\\"];
 
-/** First matching row wins (010 "classifyChildUpdatePlan"). */
-export function classifyChildUpdatePlan(plan: ChildUpdatePlan, ctx: { homeVersion: string; desktopUpdateRequest: boolean; entry: "pair" | "binary" | null }): PlanClassification {
+/**
+ * First matching row wins (010 "classifyChildUpdatePlan"). launcher (A4) is the plan probe's report of a Node that can
+ * run the package launcher; absent or null means no report. Only an npm or pnpm plan read through a census pair uses it.
+ */
+export function classifyChildUpdatePlan(plan: ChildUpdatePlan, ctx: { homeVersion: string; desktopUpdateRequest: boolean; entry: "pair" | "binary" | null;
+  launcher?: "available" | "unavailable" | null }): PlanClassification {
   const row = (installKind: InstallKind, updateRoute: UpdateRoute, updateReason: string | null): PlanClassification => ({
     installKind, updateRoute, updateReason, installedVersion: plan.currentVersion === "unknown" ? null : plan.currentVersion,
     targetVersion: plan.targetVersion, runtimeOwner: plan.runtimeOwner, planToken: plan.planToken, updateInFlight: plan.updateInFlight,
@@ -126,10 +133,18 @@ export function classifyChildUpdatePlan(plan: ChildUpdatePlan, ctx: { homeVersio
   if (plan.installer === "unknown" && GOAT_PATHS.some(marker => path.includes(marker))) return row("goat", "owner-action", "goat");
   if (plan.reason === "up-to-date") return row(installer, "none", "up-to-date");
   if (plan.canApply && plan.targetVersion !== ctx.homeVersion) return row(installer, "none", "target-mismatch");
-  if (plan.canApply && (plan.installer === "npm" || plan.installer === "pnpm") && ctx.entry === "pair") return row(installer, "owner-action", "launcher-bypassed");
+  if (plan.canApply && (plan.installer === "npm" || plan.installer === "pnpm") && ctx.entry === "pair") {
+    // A4: the apply goes through <node> <root>/bin/ocx.mjs, so it needs the Node the plan probe found.
+    if (ctx.launcher === "available") return row(installer, "orchestrated", null);
+    if (ctx.launcher === "unavailable") return row(installer, "owner-action", "launcher-node-missing");
+    return row(installer, "owner-action", "launcher-bypassed");
+  }
   if (plan.canApply) return row(installer, "orchestrated", null);
   if (plan.reason === "desktop-app-owned") return row("desktop-app", ctx.desktopUpdateRequest ? "desktop-request" : "owner-action", "desktop-app-owned");
   if (plan.reason === "mise-managed") return row("mise", "owner-action", "mise-managed");
+  // The desktop app's Debian package installs the CLI here; the plan cannot say so without breaking older
+  // Homes, which accept only the installers they know, so the Home reads it from the path.
+  if (plan.reason === "installer-unknown" && plan.cliPath === CHILD_DEB_CLI_PATH) return row("standalone", "owner-action", "deb-managed");
   if (plan.reason === "source-checkout") return row("source", "owner-action", "source-checkout");
   if (plan.reason === "installer-unknown") return row("unknown", "owner-action", "installer-unknown");
   return row(installer, "none", `refused:${plan.reason ?? "plan-unavailable"}`);

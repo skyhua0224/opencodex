@@ -20,6 +20,13 @@ type CodexCliVersionManagerRoots = Readonly<Partial<Record<CodexCliVersionManage
 
 export type TrustedNodeLaunchContext = {
   anthropicEnvSlots: readonly AnthropicParentEnvSlot[];
+  /**
+   * Variables that only exist because Bun loaded a project dotenv file, with the
+   * value Bun gave them. Null when the launcher sent no name list (an older
+   * launcher, or an environment too large to list).
+   */
+  projectDotenvEnv: Readonly<Record<string, string>> | null;
+  managedRelease: boolean;
   codexCliInspectionEnv: Readonly<{
     codexCliPath: string | null;
     path: string | null;
@@ -75,6 +82,26 @@ function parseLauncherArch(value: unknown): NodeJS.Architecture | null | undefin
   return typeof value === "string" && NODE_ARCHITECTURES.has(value) ? value as NodeJS.Architecture : undefined;
 }
 
+/**
+ * Names Bun added on top of the parent environment are project dotenv values.
+ * `OCX_*` names are excluded: the launcher itself adds internal handoff variables
+ * after the snapshot, and the ones a dotenv could abuse are sanitized above.
+ */
+function parseProjectDotenvEnv(value: unknown, env: NodeJS.ProcessEnv): Readonly<Record<string, string>> | null {
+  // An unusable list only disables this classification; the authenticated Anthropic,
+  // updater and managed-release fields beside it stay trusted.
+  if (!Array.isArray(value) || value.some(name => typeof name !== "string")) return null;
+  // Windows environment names are case-insensitive.
+  const fold = (name: string): string => process.platform === "win32" ? name.toUpperCase() : name;
+  const parentNames = new Set((value as string[]).map(fold));
+  const dotenv: Record<string, string> = {};
+  for (const [name, setting] of Object.entries(env)) {
+    if (typeof setting !== "string" || parentNames.has(fold(name)) || name.toUpperCase().startsWith("OCX_")) continue;
+    dotenv[name] = setting;
+  }
+  return Object.freeze(dotenv);
+}
+
 /** Consume the internal proof before normal CLI argument parsing. */
 export function initializeNodeLauncherContext(
   argv: string[] = process.argv,
@@ -90,6 +117,10 @@ export function initializeNodeLauncherContext(
 
   const raw = env[NODE_LAUNCH_CONTEXT_ENV];
   delete env[NODE_LAUNCH_CONTEXT_ENV];
+  // A child launcher must never inherit a project dotenv marker as parent input.
+  for (const name of Object.keys(env)) {
+    if (name.toUpperCase() === "OCX_MANAGED_RELEASE") delete env[name];
+  }
   // Older launchers used this unauthenticated marker. Never let a project
   // dotenv resurrect it as a trusted provenance channel.
   delete env.OCX_PRE_BUN_ANTHROPIC_ENV;
@@ -104,11 +135,14 @@ export function initializeNodeLauncherContext(
       version?: unknown;
       proof?: unknown;
       anthropicEnvSlots?: unknown;
+      envNames?: unknown;
+      managedRelease?: unknown;
       codexCliInspectionEnv?: unknown;
     };
     if (parsed.version !== 1 || parsed.proof !== proof || !Array.isArray(parsed.anthropicEnvSlots)) {
       return null;
     }
+    if (parsed.managedRelease !== undefined && typeof parsed.managedRelease !== "boolean") return null;
     const allowed = new Set<string>(ANTHROPIC_PARENT_ENV_SLOTS);
     const slots = parsed.anthropicEnvSlots.filter(
       (slot): slot is AnthropicParentEnvSlot => typeof slot === "string" && allowed.has(slot),
@@ -158,7 +192,8 @@ export function initializeNodeLauncherContext(
           })
         : undefined;
     if (codexCliInspectionEnv === undefined) return null;
-    trustedContext = { anthropicEnvSlots: slots, codexCliInspectionEnv };
+    const projectDotenvEnv = parseProjectDotenvEnv(parsed.envNames, env);
+    trustedContext = { anthropicEnvSlots: slots, projectDotenvEnv, managedRelease: parsed.managedRelease === true, codexCliInspectionEnv };
     return trustedContext;
   } catch {
     return null;
@@ -167,6 +202,10 @@ export function initializeNodeLauncherContext(
 
 export function trustedNodeLauncherContext(): TrustedNodeLaunchContext | null {
   return trustedContext;
+}
+
+export function trustedManagedReleaseOptIn(): boolean {
+  return trustedContext?.managedRelease === true;
 }
 import {
   CODEX_CLI_TRANSPORT_ENV_KEYS,

@@ -57,6 +57,7 @@ import {
   acquireConfigWriteLock,
   releaseConfigWriteLock,
   configWriteLockFailureMessage, withConfigWriteLockHeld,
+  ConfigWriteContentChanged,
 } from "../config-write-lock";
 import type { LockHandle } from "../config-write-lock";
 import { shouldInjectApiAuthHeader } from "../loopback-target";
@@ -452,7 +453,7 @@ function restoreCodexConfigInlineImpl(
     if (journal.unverified) {
       return {
         state: "failed", changed: false, action: "failed",
-        message: "Codex journal recovery was not verified; current configuration files and the journal were preserved.",
+        message: "Codex journal recovery was not verified; current configuration files and the journal were preserved. Run ocx doctor to compare each file with its journal baseline.",
       };
     }
     if (journal.profileRestoreFailed) {
@@ -523,7 +524,10 @@ function restoreCodexConfigInlineImpl(
       : { state: "failed", changed: false, action: "failed", message: restored.message };
   } catch (error) {
     if (error instanceof CodexHomeOwnerRefusal) throw error;
-    return { state: "failed", changed: false, action: "failed", message: error instanceof Error ? error.message : String(error) };
+    return {
+      state: "failed", changed: false, action: "failed", message: error instanceof Error ? error.message : String(error),
+      ...(error instanceof ConfigWriteContentChanged ? { retryable: true } : {}),
+    };
   }
 }
 
