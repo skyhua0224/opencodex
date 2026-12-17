@@ -8,6 +8,7 @@
 
 import type { WorkspaceSections } from "./catalog";
 import type { ProviderModelUsageRow } from "../components/provider-workspace/types";
+import { formatTokens } from "../format-tokens";
 
 /**
  * Per-provider model count as returned by /api/selected-models.
@@ -229,6 +230,9 @@ export function formatRequestCount(n: number | undefined, locale = "en"): string
     if (n >= 1_000) return `${trimDe((n / 1_000).toFixed(1))} Tsd.`;
     return String(n);
   }
+  // CJK locales share the myriad scale with the shared token formatter (zh 万/亿,
+  // zh-TW 萬/億, ko 만/억), so every count display uses one set of units.
+  if (loc === "zh" || loc === "ko") return formatTokens(n, locale);
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2).replace(/\.?0+$/, "")}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
